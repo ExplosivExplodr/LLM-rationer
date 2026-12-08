@@ -1,0 +1,320 @@
+//! Command line parsing and the knobs both run modes share.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::error::EngineError;
+
+/// Port `llama-server` listens on when not overridden.
+pub const DEFAULT_PORT: u16 = 8089;
+/// Context window requested from `llama-server`.
+const CONTEXT_TOKENS: &str = "8192";
+/// Per-request timeout applied to the upstream client.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Pause between readiness probes while the model loads.
+const READINESS_INTERVAL: Duration = Duration::from_millis(500);
+/// Give up waiting for the server after this long.
+const READINESS_DEADLINE: Duration = Duration::from_secs(900);
+
+/// Which run mode the binary was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Interactive terminal chat (the original behaviour).
+    Chat,
+    /// OpenAI-compatible HTTP proxy in front of `llama-server`.
+    Proxy,
+}
+
+/// Everything the engine needs to run, resolved from argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Path to the `llama-server` executable.
+    pub server_bin: PathBuf,
+    /// Path to the `.gguf` model file.
+    pub model_path: PathBuf,
+    /// Reasoning effort: `low`, `medium`, `high` or `xhigh`.
+    pub effort: String,
+    /// Port `llama-server` listens on.
+    pub port: u16,
+    /// Port the proxy binds to in proxy mode.
+    pub proxy_listen_port: u16,
+    /// Run mode.
+    pub mode: Mode,
+    /// Skip the L2 page-cache pre-warm pass.
+    pub no_prewarm: bool,
+    /// Do not spawn a server; assume one is already reachable.
+    pub external_server: bool,
+    /// Test seam: overrides [`READINESS_DEADLINE`] when set.
+    readiness_override: Option<Duration>,
+}
+
+impl EngineConfig {
+    /// Parse the supported argument forms.
+    ///
+    /// ```text
+    /// engine [--proxy] [--port N] [--listen N] [--no-prewarm] [--external]
+    ///        <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]
+    /// ```
+    ///
+    /// Positionals keep the leading position for backwards compatibility with
+    /// `engine <server> <model> high`.
+    pub fn from_args<I: IntoIterator<Item = String>>(args: I) -> Result<Self, EngineError> {
+        let argv: Vec<String> = args.into_iter().collect();
+        let program = argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "engine".to_string());
+
+        let mut flags: Vec<(String, Option<String>)> = Vec::new();
+        let mut positionals: Vec<String> = Vec::new();
+        let mut iter = argv.iter().skip(1).peekable();
+
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                positionals.extend(iter.cloned());
+                break;
+            }
+            let Some(flag) = arg.strip_prefix("--") else {
+                positionals.push(arg.clone());
+                continue;
+            };
+            // Value flags accept both `--port 80` and `--port=80`.
+            if let Some((name, value)) = flag.split_once('=') {
+                flags.push((name.to_string(), Some(value.to_string())));
+                continue;
+            }
+            match flag {
+                "proxy" | "no-prewarm" | "external" => flags.push((flag.to_string(), None)),
+                "port" | "listen" => {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| EngineError::Usage(format!("--{flag} requires a value")))?;
+                    flags.push((flag.to_string(), Some(value.clone())));
+                }
+                other => return Err(EngineError::Usage(format!("unknown flag --{other}"))),
+            }
+        }
+
+        if positionals.len() < 2 {
+            return Err(EngineError::Usage(usage(&program)));
+        }
+
+        let flag_value = |name: &str| -> Option<String> {
+            flags
+                .iter()
+                .find(|(k, _)| k == name)
+                .and_then(|(_, v)| v.clone())
+        };
+        let has_flag = |name: &str| flags.iter().any(|(k, _)| k == name);
+
+        let parse_port = |name: &str, raw: String| -> Result<u16, EngineError> {
+            raw.parse::<u16>()
+                .map_err(|_| EngineError::Usage(format!("--{name} must be a number, got {raw}")))
+        };
+
+        let port = match flag_value("port") {
+            Some(v) => parse_port("port", v)?,
+            None => DEFAULT_PORT,
+        };
+        let proxy_listen_port = match flag_value("listen") {
+            Some(v) => parse_port("listen", v)?,
+            None => port,
+        };
+
+        // An external server has no child to manage and no tiers for us to
+        // program, so it implies skipping the pre-warm as well.
+        let external = has_flag("external");
+
+        Ok(EngineConfig {
+            server_bin: PathBuf::from(&positionals[0]),
+            model_path: PathBuf::from(&positionals[1]),
+            effort: normalize_effort(positionals.get(2).map(|s| s.as_str()).unwrap_or("high")),
+            port,
+            proxy_listen_port,
+            mode: if has_flag("proxy") { Mode::Proxy } else { Mode::Chat },
+            no_prewarm: has_flag("no-prewarm") || external,
+            external_server: external,
+            readiness_override: None,
+        })
+    }
+
+    /// Override the readiness deadline; intended for tests.
+    pub fn with_readiness_deadline(mut self, deadline: Duration) -> Self {
+        self.readiness_override = Some(deadline);
+        self
+    }
+
+
+    /// Base URL of the inference endpoint.
+    ///
+    /// Both the readiness probe and the chat completion request derive from
+    /// here, so host and port can never drift apart. That drift is what left the
+    /// original code pointing at the non-existent host `http://127.0.0` while
+    /// starting the server on port 8089.
+    pub fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Full URL of the chat completions route.
+    pub fn chat_completions_url(&self) -> String {
+        format!("{}/v1/chat/completions", self.endpoint())
+    }
+
+    /// URL of the server health route.
+    pub fn health_url(&self) -> String {
+        format!("{}/health", self.endpoint())
+    }
+
+    /// Socket address the proxy binds to.
+    pub fn proxy_listen_addr(&self) -> String {
+        format!("127.0.0.1:{}", self.proxy_listen_port)
+    }
+
+    /// Per-request upstream timeout.
+    pub fn request_timeout(&self) -> Duration {
+        REQUEST_TIMEOUT
+    }
+
+    /// Pause between readiness probes.
+    pub fn readiness_interval(&self) -> Duration {
+        READINESS_INTERVAL
+    }
+
+    /// Total budget for the readiness wait.
+    pub fn readiness_deadline(&self) -> Duration {
+        self.readiness_override.unwrap_or(READINESS_DEADLINE)
+    }
+
+    /// Context window tokens requested from the server.
+    pub fn context_tokens(&self) -> &'static str {
+        CONTEXT_TOKENS
+    }
+}
+
+/// Clamp free-form effort input to the values upstream accepts.
+pub fn normalize_effort(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => "low".to_string(),
+        "medium" | "med" => "medium".to_string(),
+        "xhigh" | "max" => "xhigh".to_string(),
+        _ => "high".to_string(),
+    }
+}
+
+/// Help text, also used as the body of the usage error.
+pub fn usage(program: &str) -> String {
+    format!(
+        "Usage: {program} [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] \
+         <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]\n\
+         \x20 --proxy       expose an OpenAI-compatible endpoint instead of terminal chat\n\
+         \x20 --port        llama-server port (default {DEFAULT_PORT})\n\
+         \x20 --listen      port the proxy binds to (defaults to --port)\n\
+         \x20 --external    do not spawn a server; use one already running on --port\n\
+         \x20 --no-prewarm  skip the L2 page-cache warm-up pass"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn legacy_positional_invocation_still_parses() {
+        let cfg =
+            EngineConfig::from_args(args(&["engine", "/bin/ls", "/m.gguf", "xhigh"])).unwrap();
+        assert_eq!(cfg.server_bin, PathBuf::from("/bin/ls"));
+        assert_eq!(cfg.model_path, PathBuf::from("/m.gguf"));
+        assert_eq!(cfg.effort, "xhigh");
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert_eq!(cfg.mode, Mode::Chat);
+        assert!(!cfg.no_prewarm);
+    }
+
+    #[test]
+    fn effort_defaults_to_high() {
+        let cfg = EngineConfig::from_args(args(&["e", "/s", "/m"])).unwrap();
+        assert_eq!(cfg.effort, "high");
+    }
+
+    #[test]
+    fn too_few_positionals_is_a_usage_error() {
+        let err = EngineConfig::from_args(args(&["e", "/s"])).unwrap_err();
+        assert!(matches!(err, EngineError::Usage(_)));
+        assert!(err.to_string().contains("Usage:"));
+    }
+
+    #[test]
+    fn flags_before_positionals() {
+        let cfg =
+            EngineConfig::from_args(args(&["e", "--proxy", "--port", "9000", "/s", "/m"])).unwrap();
+        assert_eq!(cfg.mode, Mode::Proxy);
+        assert_eq!(cfg.port, 9000);
+        assert_eq!(cfg.proxy_listen_port, 9000);
+    }
+
+    #[test]
+    fn equals_form_flags() {
+        let cfg =
+            EngineConfig::from_args(args(&["e", "--port=7001", "--listen=8123", "/s", "/m"]))
+                .unwrap();
+        assert_eq!(cfg.port, 7001);
+        assert_eq!(cfg.proxy_listen_port, 8123);
+        assert_eq!(cfg.proxy_listen_addr(), "127.0.0.1:8123");
+    }
+
+    #[test]
+    fn external_implies_no_spawn_and_no_prewarm() {
+        let cfg = EngineConfig::from_args(args(&["e", "--external", "/s", "/m"])).unwrap();
+        assert!(cfg.external_server);
+        assert!(cfg.no_prewarm);
+    }
+
+    #[test]
+    fn non_numeric_port_is_rejected() {
+        let err = EngineConfig::from_args(args(&["e", "--port", "abc", "/s", "/m"])).unwrap_err();
+        assert!(err.to_string().contains("must be a number"));
+    }
+
+    #[test]
+    fn value_less_flag_is_rejected() {
+        let err = EngineConfig::from_args(args(&["e", "--port"])).unwrap_err();
+        assert!(matches!(err, EngineError::Usage(_)));
+    }
+
+    #[test]
+    fn unknown_flag_is_rejected() {
+        let err = EngineConfig::from_args(args(&["e", "--bogus", "/s", "/m"])).unwrap_err();
+        assert!(err.to_string().contains("unknown flag"));
+    }
+
+    #[test]
+    fn double_dash_passes_positionals_through() {
+        let cfg = EngineConfig::from_args(args(&["e", "--", "/s", "/m", "low"])).unwrap();
+        assert_eq!(cfg.effort, "low");
+    }
+
+    #[test]
+    fn effort_is_normalized_and_clamped() {
+        assert_eq!(normalize_effort("XHIGH"), "xhigh");
+        assert_eq!(normalize_effort(" medium "), "medium");
+        assert_eq!(normalize_effort("nonsense"), "high");
+    }
+
+    #[test]
+    fn endpoint_is_derived_from_port() {
+        let mut cfg = EngineConfig::from_args(args(&["e", "/s", "/m"])).unwrap();
+        assert_eq!(cfg.endpoint(), "http://127.0.0.1:8089");
+        assert_eq!(
+            cfg.chat_completions_url(),
+            "http://127.0.0.1:8089/v1/chat/completions"
+        );
+        assert_eq!(cfg.health_url(), "http://127.0.0.1:8089/health");
+        cfg.port = 9099;
+        assert_eq!(cfg.endpoint(), "http://127.0.0.1:9099");
+        assert_eq!(cfg.chat_completions_url(), "http://127.0.0.1:9099/v1/chat/completions");
+    }
+}
