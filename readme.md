@@ -32,14 +32,14 @@ The `-ot` (override-tensor) rule is the planner's main output: it keeps expert
 blocks `0..N` on the GPU and pushes the rest to the CPU. The number `N` is derived
 from the model's real per-block expert size and the current free VRAM.
 
-> **Note on the offload mechanism.** llama.cpp also has a native, adaptive
-> alternative — `--n-cpu-moe N` together with `--moe-cache-mib` /
-> `--moe-cache-cpu-share` — which keeps a live cache of the *hottest* experts on
-> the GPU instead of a static per-block split. For large Mixture-of-Experts models
-> this is usually the better lever, because which experts fire changes every
-> token. The planner here currently emits the static `-ot` form; using it to
-> compute `--n-cpu-moe`/`--moe-cache-mib` is the natural next step (see
-> *Roadmap*).
+> **Note on the offload mechanism.** For a Mixture-of-Experts model that does not
+> fit, the planner uses llama.cpp's own hybrid placement — `--n-cpu-moe N` —
+> which keeps the first N layers' experts on the CPU and lets llama.cpp place the
+> rest. It deliberately does **not** emit a static `-ot ...=CPU` split or a
+> `--moe-cache-mib` reservation: measured on a 6 GB GPU, the static split ran
+> ~2× slower (experts recomputed from CPU every token) and the cache reservation
+> OOM'd by holding its full budget on top of the GPU layers. Plain `--n-cpu-moe`
+> was both faster and safer (qwen4-35B 21 → 34 tok/s; gpt-oss-20b 12 → 26 tok/s).
 
 ## Usage
 
@@ -95,7 +95,7 @@ strategy:
 | --- | --- | --- |
 | `cpu-only` | no usable CUDA GPU | `-ngl 0` |
 | `full-gpu` | model weights fit in (90% of) free VRAM | `-ngl 99`, no offload |
-| `moe-cache` | MoE model that spills | `--n-cpu-moe N`, `--moe-cache-mib`, `-ot` |
+| `moe-cache` | MoE model that spills | `--n-cpu-moe N` (hybrid) |
 | `partial-offload` | dense model that spills | reduced `-ngl` |
 
 Context is chosen from the model's own window: clamped to 8192 on a small GPU,
@@ -115,9 +115,9 @@ still launches on a conservative plan instead of failing to start.
 
 ## Roadmap
 
-- A measure-and-tune loop: launch a few candidate `--n-cpu-moe` /
-  `--moe-cache-mib` values, benchmark each with `bench_api.py`, and keep the
-  fastest. (The current MoE-cache size is arithmetic, not measured.)
+- A measure-and-tune loop: launch a few candidate `--n-cpu-moe N` values,
+  benchmark each with `bench_api.py`, and keep the fastest (the current N is
+  arithmetic from block size, not measured).
 - Multi-GPU awareness: plan per device instead of assuming the first GPU.
 - Fail loudly (rather than guessing) when `nvidia-smi` is present but misbehaves.
 
