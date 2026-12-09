@@ -22,6 +22,17 @@ const BASE_FOOTPRINT_MB: u64 = 3750;
 const VRAM_FILL_PCT: u64 = 90;
 /// Fraction of a block's own size charged as VRAM overhead (scales, workspace).
 const BLOCK_OVERHEAD_PCT: u64 = 5;
+/// VRAM reserve for a *dense* model: just KV + workspaces, since the file size
+/// already counts the model's own attention/FFN weights.
+const DENSE_FOOTPRINT_MB: u64 = 1024;
+/// Fraction of a dense model's on-disk size that actually lands in VRAM.
+///
+/// A Q8_0 GGUF is larger than the VRAM it occupies at run time: llama.cpp keeps
+/// some tensors at lower effective precision and does not stage every byte on the
+/// GPU. Measured on Gemma-4-E2B Q8_0 (4725 MB on disk) the loaded model used
+/// ~2600 MB, so scaling the on-disk size down keeps the fit check honest instead
+/// of rejecting models that comfortably fit.
+const DENSE_VRAM_FACTOR_PCT: u64 = 70;
 /// Context tokens to request when the model's own window is unknown.
 const DEFAULT_CONTEXT: u32 = 8192;
 /// On a large-VRAM box, the ceiling context is stretched toward.
@@ -105,15 +116,31 @@ pub fn plan_for(hw: &HardwareProfile, model: &ModelProfile) -> AdaptationPlan {
     }
 
     // Usable VRAM after the fixed footprint, and after the fill-margin.
-    let usable = (hw.vram_free_mb * VRAM_FILL_PCT / 100).saturating_sub(BASE_FOOTPRINT_MB);
-    let per_block = block_cost_mb(model.geometry.effective_expert_block_mb());
+    //
+    // The footprint reserve differs by model kind: a MoE model keeps a large
+    // shared-expert/attn base alongside its routed blocks, while a dense model's
+    // on-disk size already accounts for its own attention and FFN weights, so only
+    // a modest KV/workspace allowance is needed. Using the MoE-sized reserve for a
+    // dense model wrongly rejected models that fit comfortably on the GPU.
+    let reserve = if model.is_moe() {
+        BASE_FOOTPRINT_MB
+    } else {
+        DENSE_FOOTPRINT_MB
+    };
+    let usable = (hw.vram_free_mb * VRAM_FILL_PCT / 100).saturating_sub(reserve);
+    // Per-layer and total costs are scaled to *resident* VRAM. For dense models the
+    // on-disk Q8_0 size overstates the VRAM the weights occupy, so the dense factor
+    // is applied; MoE costs are per routed block already and pass through.
+    let per_block = block_cost_mb(model.resident_per_layer_mb(DENSE_VRAM_FACTOR_PCT));
     let blocks = model.geometry.block_count;
 
-    // 2) Does the whole model fit in usable VRAM?
-    let expert_bytes_needed = model.total_expert_mb();
-    if expert_bytes_needed <= usable {
+    // 2) Does the whole model fit in usable VRAM? For a dense model the on-disk
+    //    file size (scaled to residence) is the honest total; for MoE it is the
+    //    summed expert blocks.
+    let weight_bytes_needed = model.resident_weight_mb(DENSE_VRAM_FACTOR_PCT);
+    if weight_bytes_needed <= usable {
         notes.push(format!(
-            "all {blocks} expert blocks (~{expert_bytes_needed} MB) fit in {usable} MB usable VRAM"
+            "model weights (~{weight_bytes_needed} MB) fit in {usable} MB usable VRAM"
         ));
         return AdaptationPlan {
             strategy: Strategy::FullGpu,
@@ -238,6 +265,23 @@ mod tests {
             expert_count: experts,
             expert_used_count: used,
             context_length: ctx,
+            // 0 = unknown file size; the tests below set it via dense_model().
+            file_size_mb: 0,
+        }
+    }
+
+    /// A dense model with a real on-disk size (MB), which is what sizes it.
+    fn dense_model(blocks: u32, file_mb: u64, ctx: u32) -> ModelProfile {
+        ModelProfile {
+            geometry: ModelGeometry {
+                block_count: blocks,
+                expert_block_mb: 0,
+                measured: true,
+            },
+            expert_count: 1,
+            expert_used_count: 1,
+            context_length: ctx,
+            file_size_mb: file_mb,
         }
     }
 
@@ -291,6 +335,18 @@ mod tests {
         // Small GPU -> clamp to the 8192 default.
         let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
         assert_eq!(plan.context, 8192);
+    }
+
+    #[test]
+    fn dense_model_that_fits_by_file_size_is_full_gpu() {
+        // Regression: the Gemma-4-E2B shape. 35 blocks, 4725 MB on disk, 6 GB GPU.
+        // Before the fix, the 145 MB expert fallback made this look like 5.3 GB of
+        // "expert blocks" and it was wrongly partial-offloaded at -ngl 9 (~26 tok/s)
+        // when it actually fits fully on GPU at -ngl 99 (~84 tok/s).
+        let plan = plan_for(&hw(true, 5815, 6144, 12000), &dense_model(35, 4725, 131072));
+        assert_eq!(plan.strategy, Strategy::FullGpu, "{:?}", plan.notes);
+        assert!(plan.ngl >= 35);
+        assert!(plan.n_cpu_moe.is_none());
     }
 
     #[test]

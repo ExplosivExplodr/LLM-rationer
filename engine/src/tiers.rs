@@ -111,23 +111,45 @@ pub struct TierPlan {
     pub l2_budget_mb: u64,
     /// Geometry the plan was derived from.
     pub geometry: ModelGeometry,
+    /// True when the model routes across experts (`_exps` tensors exist). Dense
+    /// models have no expert tensors, so no `-ot` rule or expert pinning applies.
+    pub is_moe: bool,
 }
 
 impl TierPlan {
     /// Snapshot current hardware state and derive the tier split for `model`.
+    ///
+    /// The model is probed for block geometry *and* MoE routing, so a dense
+    /// checkpoint is planned as dense (no expert offload) rather than being
+    /// handed an `-ot` rule that matches nothing.
     pub fn compute(model_path: &Path) -> Self {
-        Self::with_geometry(
+        let profile = ModelProfile::probe(model_path);
+        Self::with_geometry_moe(
             telemetry::vram_free_mb(),
             telemetry::ram_avail_mb(),
-            ModelGeometry::probe(model_path),
+            profile.geometry,
+            profile.is_moe(),
         )
     }
 
     /// Derive the tier split from explicit geometry, for tests and probes.
+    ///
+    /// Assumes a MoE model (the historical behaviour); use
+    /// [`TierPlan::with_geometry_moe`] to state it explicitly.
     pub fn with_geometry(
         vram_free_mb: u64,
         ram_avail_mb: u64,
         geometry: ModelGeometry,
+    ) -> Self {
+        Self::with_geometry_moe(vram_free_mb, ram_avail_mb, geometry, true)
+    }
+
+    /// Derive the tier split, stating whether the model is MoE.
+    pub fn with_geometry_moe(
+        vram_free_mb: u64,
+        ram_avail_mb: u64,
+        geometry: ModelGeometry,
+        is_moe: bool,
     ) -> Self {
         let cost = block_cost_mb(geometry.effective_expert_block_mb());
         // What is left after the fixed L1 footprint is usable for experts.
@@ -143,6 +165,7 @@ impl TierPlan {
             l1_expert_blocks,
             l2_budget_mb,
             geometry,
+            is_moe,
         }
     }
 
@@ -163,7 +186,14 @@ impl TierPlan {
 
     /// `-ot` expression for `llama-server`: keep blocks `0..l1_expert_blocks` on
     /// the GPU and push everything above that to CPU (L2/L3).
+    ///
+    /// A dense model has no `_exps` tensors, so there is nothing to offload and
+    /// the rule is empty — handing llama.cpp an `_exps` pattern for a dense
+    /// checkpoint matches nothing and only invites confusion.
     pub fn offload_regex(&self) -> String {
+        if !self.is_moe {
+            return String::new();
+        }
         offload_regex_to_ceiling(self.l1_expert_blocks, self.geometry.block_count)
     }
 
@@ -174,10 +204,18 @@ impl TierPlan {
         } else {
             "block count unknown, assuming 100".to_string()
         };
-        format!(
-            "L1 VRAM free: {} MB -> pinning expert blocks 0..{} | L2 RAM avail: {} MB -> {} MB page-cache budget | L3 NVMe: cold experts + Engram table | model: {}",
-            self.vram_free_mb, self.l1_expert_blocks, self.ram_avail_mb, self.l2_budget_mb, geo
-        )
+        let kind = if self.is_moe { "MoE" } else { "dense" };
+        if self.is_moe {
+            format!(
+                "L1 VRAM free: {} MB -> pinning expert blocks 0..{} | L2 RAM avail: {} MB -> {} MB page-cache budget | L3 NVMe: cold experts + Engram table | model: {} ({kind})",
+                self.vram_free_mb, self.l1_expert_blocks, self.ram_avail_mb, self.l2_budget_mb, geo
+            )
+        } else {
+            format!(
+                "L1 VRAM free: {} MB -> no expert offload (dense) | L2 RAM avail: {} MB -> {} MB page-cache budget | L3 NVMe: paged weights | model: {} ({kind})",
+                self.vram_free_mb, self.ram_avail_mb, self.l2_budget_mb, geo
+            )
+        }
     }
 }
 
@@ -443,6 +481,9 @@ pub struct ModelProfile {
     pub expert_used_count: u32,
     /// Trained context window in tokens (0 when unknown).
     pub context_length: u32,
+    /// On-disk size of the model file in MB (0 when unknown). This is the only
+    /// trustworthy size for a *dense* model, which has no per-block expert size.
+    pub file_size_mb: u64,
 }
 
 impl ModelProfile {
@@ -465,11 +506,15 @@ impl ModelProfile {
         let expert_count = header.as_ref().map(|h| h.expert_count).unwrap_or(0);
         let expert_used_count = header.as_ref().map(|h| h.expert_used_count).unwrap_or(0);
         let context_length = header.as_ref().map(|h| h.context_length).unwrap_or(0);
+        let file_size_mb = std::fs::metadata(path)
+            .map(|m| m.len() / (1024 * 1024))
+            .unwrap_or(0);
         ModelProfile {
             geometry,
             expert_count,
             expert_used_count,
             context_length,
+            file_size_mb,
         }
     }
 
@@ -479,8 +524,65 @@ impl ModelProfile {
     }
 
     /// Total expert weight bytes across all blocks, in MB.
+    ///
+    /// Only meaningful for a MoE model; a dense checkpoint has no expert blocks,
+    /// so use [`ModelProfile::total_weight_mb`] there instead.
     pub fn total_expert_mb(&self) -> u64 {
         self.geometry.block_count as u64 * self.geometry.effective_expert_block_mb()
+    }
+
+    /// Best estimate of the weights that must be resident, in MB.
+    ///
+    /// For a dense model the per-block expert size is meaningless, so fall back
+    /// to the on-disk file size — that is the only trustworthy total and it stops
+    /// the planner from believing a 5 GB dense model is 5.3 GB of "expert blocks".
+    /// The on-disk size is scaled by [`crate::adapt`]'s dense VRAM factor before
+    /// the fit check, since a Q8_0 file is larger than the VRAM it occupies.
+    pub fn total_weight_mb(&self) -> u64 {
+        if self.is_moe() {
+            self.total_expert_mb()
+        } else if self.file_size_mb > 0 {
+            self.file_size_mb
+        } else {
+            self.total_expert_mb()
+        }
+    }
+
+    /// Estimated VRAM cost of a single layer, in MB.
+    ///
+    /// MoE layers are costed by their routed-expert block; dense layers by the
+    /// file size spread evenly over the block count.
+    pub fn per_layer_mb(&self) -> u64 {
+        if self.is_moe() {
+            self.geometry.effective_expert_block_mb()
+        } else if self.geometry.block_count > 0 && self.file_size_mb > 0 {
+            self.file_size_mb / self.geometry.block_count as u64
+        } else {
+            self.geometry.effective_expert_block_mb()
+        }
+    }
+
+    /// On-disk weight total in MB, scaled to the VRAM it actually occupies.
+    ///
+    /// A quantized GGUF on disk is larger than the resident VRAM footprint, so the
+    /// planner multiplies the file size by `factor_pct` before comparing against
+    /// the usable VRAM budget. MoE models are already costed per routed block and
+    /// are returned unchanged.
+    pub fn resident_weight_mb(&self, factor_pct: u64) -> u64 {
+        if self.is_moe() {
+            self.total_expert_mb()
+        } else {
+            self.total_weight_mb() * factor_pct / 100
+        }
+    }
+
+    /// Per-layer resident cost in MB, scaled for dense models.
+    pub fn resident_per_layer_mb(&self, factor_pct: u64) -> u64 {
+        if self.is_moe() {
+            self.geometry.effective_expert_block_mb()
+        } else {
+            self.per_layer_mb() * factor_pct / 100
+        }
     }
 }
 
@@ -771,6 +873,35 @@ mod tests {
         };
         let plan = TierPlan::with_geometry(8000, 20_000, geometry);
         assert!(plan.describe().contains("41 blocks"), "{}", plan.describe());
+    }
+
+    #[test]
+    fn dense_model_offloads_no_experts_and_says_so() {
+        // A dense checkpoint has no _exps tensors, so the -ot rule must be empty
+        // and the banner must not claim to be pinning expert blocks.
+        let geometry = ModelGeometry {
+            block_count: 35,
+            expert_block_mb: 145,
+            measured: true,
+        };
+        let plan = TierPlan::with_geometry_moe(5815, 12_000, geometry, false);
+        assert!(!plan.is_moe);
+        assert_eq!(plan.offload_regex(), "");
+        assert!(plan.describe().contains("dense"), "{}", plan.describe());
+        assert!(!plan.describe().contains("pinning expert blocks"), "{}", plan.describe());
+    }
+
+    #[test]
+    fn moe_model_still_emits_offload_and_says_moe() {
+        let geometry = ModelGeometry {
+            block_count: 41,
+            expert_block_mb: 416,
+            measured: true,
+        };
+        let plan = TierPlan::with_geometry_moe(5747, 12_000, geometry, true);
+        assert!(plan.is_moe);
+        assert!(!plan.offload_regex().is_empty());
+        assert!(plan.describe().contains("MoE"), "{}", plan.describe());
     }
 
     #[test]

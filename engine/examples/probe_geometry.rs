@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use rationer::tiers::{probe_moe_info, ModelGeometry, TierPlan};
+use rationer::tiers::{probe_moe_info, ModelGeometry, ModelProfile, TierPlan};
 
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
@@ -17,6 +17,7 @@ fn main() {
 
     let geometry = ModelGeometry::probe(Path::new(&path));
     let moe = probe_moe_info(Path::new(&path));
+    let profile = ModelProfile::probe(Path::new(&path));
     println!("path      : {path}");
     println!("measured  : {}", geometry.measured);
     println!("blocks    : {}", geometry.block_count);
@@ -24,13 +25,13 @@ fn main() {
         "block MB  : {}",
         geometry.effective_expert_block_mb()
     );
-    if moe.expert_count > 0 {
+    if profile.is_moe() {
         println!(
             "experts   : {} total, {} used/token",
             moe.expert_count, moe.expert_used_count
         );
     } else {
-        println!("experts   : unknown (no MoE keys in header)");
+        println!("kind      : dense (no expert tensors; no -ot offload)");
     }
 
     // Real plan for *this* machine: free VRAM and available RAM are probed live.
