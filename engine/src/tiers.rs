@@ -343,12 +343,18 @@ impl fmt::Display for TierPlan {
 struct GgufHeader {
     block_count: Option<u32>,
     expert_block_mb: u64,
+    /// `<arch>.expert_count` — total experts per MoE layer (0 when absent).
+    expert_count: u32,
+    /// `<arch>.expert_used_count` — experts routed per token (0 when absent).
+    expert_used_count: u32,
+    /// `<arch>.context_length` — trained context window in tokens (0 when absent).
+    context_length: u32,
 }
 
-/// Parse `<arch>.block_count` and the per-block expert weight size from a GGUF
-/// v2/v3 header plus its tensor-info table.
+/// Parse `<arch>.block_count`, the MoE expert counts and the per-block expert
+/// weight size from a GGUF v2/v3 header plus its tensor-info table.
 ///
-/// Both sections are metadata: reading them touches only the file head, never the
+/// All of this is metadata: reading it touches only the file head, never the
 /// multi-gigabyte weight blob, so the cost is proportional to tensor count.
 fn read_header(path: &Path) -> Option<GgufHeader> {
     let file = File::open(path).ok()?;
@@ -373,13 +379,31 @@ fn read_header(path: &Path) -> Option<GgufHeader> {
     }
 
     let mut block_count = None;
+    let mut expert_count = 0u32;
+    let mut expert_used_count = 0u32;
+    let mut context_length = 0u32;
     for _ in 0..n_kv {
         let key = read_string(&mut reader)?;
         let value_type = read_u32(&mut reader)?;
-        if key.ends_with(".block_count") && value_type == 4 {
+        // These planning-critical keys all arrive as u32.
+        if value_type == 4 && key.ends_with(".block_count") {
             block_count = read_u32(&mut reader);
             // Keep scanning: tensor info follows the KV section, so we cannot
             // stop early without giving up the per-block size measurement.
+            continue;
+        }
+        if value_type == 4 && key.ends_with(".expert_used_count") {
+            expert_used_count = read_u32(&mut reader).unwrap_or(0);
+            continue;
+        }
+        if value_type == 4 && key.ends_with(".expert_count") {
+            // `expert_count` is a suffix of `expert_used_count`; ordering this
+            // check second means `.expert_used_count` is matched first above.
+            expert_count = read_u32(&mut reader).unwrap_or(0);
+            continue;
+        }
+        if value_type == 4 && key.ends_with(".context_length") {
+            context_length = read_u32(&mut reader).unwrap_or(0);
             continue;
         }
         skip_value(&mut reader, value_type, 0)?;
@@ -389,20 +413,112 @@ fn read_header(path: &Path) -> Option<GgufHeader> {
     Some(GgufHeader {
         block_count,
         expert_block_mb,
+        expert_count,
+        expert_used_count,
+        context_length,
     })
+}
+
+/// Public description of a model's sparse-expert shape, for probes and logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeInfo {
+    /// Total experts per MoE layer (0 when the file does not say).
+    pub expert_count: u32,
+    /// Experts activated per token (0 when the file does not say).
+    pub expert_used_count: u32,
+}
+
+/// A model's planning-relevant shape: block geometry, MoE routing, and context.
+///
+/// This is the model half of the adaptation decision. It bundles
+/// [`ModelGeometry`] with the routing counts a strategy needs to choose between a
+/// static `-ot` split and an adaptive expert cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelProfile {
+    /// Block count, per-block expert size, and whether it was measured.
+    pub geometry: ModelGeometry,
+    /// Total experts per MoE layer (0 for a dense model or unknown).
+    pub expert_count: u32,
+    /// Experts routed per token (0 for a dense model or unknown).
+    pub expert_used_count: u32,
+    /// Trained context window in tokens (0 when unknown).
+    pub context_length: u32,
+}
+
+impl ModelProfile {
+    /// Probe a GGUF file; falls back to a dense default when unreadable.
+    pub fn probe(path: &Path) -> Self {
+        let header = read_header(path);
+        let geometry = match &header {
+            Some(h) => match h.block_count {
+                Some(count) if count > 0 => ModelGeometry {
+                    block_count: count.min(OFFLOAD_BLOCK_CEILING),
+                    expert_block_mb: h.expert_block_mb,
+                    measured: true,
+                },
+                _ => ModelGeometry::default(),
+            },
+            None => ModelGeometry::default(),
+        };
+        // A model is MoE when it declares more than one expert; `>1` (not `>0`)
+        // keeps a single-expert or densely-routed file on the dense path.
+        let expert_count = header.as_ref().map(|h| h.expert_count).unwrap_or(0);
+        let expert_used_count = header.as_ref().map(|h| h.expert_used_count).unwrap_or(0);
+        let context_length = header.as_ref().map(|h| h.context_length).unwrap_or(0);
+        ModelProfile {
+            geometry,
+            expert_count,
+            expert_used_count,
+            context_length,
+        }
+    }
+
+    /// True when the model routes across more than one expert per layer.
+    pub fn is_moe(&self) -> bool {
+        self.expert_count > 1
+    }
+
+    /// Total expert weight bytes across all blocks, in MB.
+    pub fn total_expert_mb(&self) -> u64 {
+        self.geometry.block_count as u64 * self.geometry.effective_expert_block_mb()
+    }
+}
+
+/// Read just the MoE expert routing counts from a GGUF header.
+///
+/// Returns zeros when the file is unreadable or carries no such keys, so callers
+/// can display "unknown" rather than failing. This is purely informational today;
+/// it is the input a future `--n-cpu-moe` planner would need.
+pub fn probe_moe_info(path: &Path) -> MoeInfo {
+    match read_header(path) {
+        Some(h) => MoeInfo {
+            expert_count: h.expert_count,
+            expert_used_count: h.expert_used_count,
+        },
+        None => MoeInfo {
+            expert_count: 0,
+            expert_used_count: 0,
+        },
+    }
 }
 
 /// Sum the on-disk size of block 0's routed-expert tensors (`ffn_*_exps`).
 ///
 /// Only the first block is measured: expert blocks are uniform in every MoE
-/// layout we target, so one sample is enough and keeps the scan short. Tensors
-/// whose quantisation type we do not know are skipped rather than aborting the
-/// probe, so an exotic format degrades to the fallback size instead of losing
-/// the block count we already read.
+/// layout we target, so one sample is enough. Tensors whose quantisation type we
+/// do not know are skipped rather than aborting the probe, so an exotic format
+/// degrades to the fallback size instead of losing the block count we already
+/// read.
+///
+/// The scan visits **every** tensor-info entry rather than stopping at the first
+/// non-block-0 name. Real checkpoints do not keep a block's tensors contiguous:
+/// the Qwen4-35B-A3B file interleaves other blocks' tensors between block 0's
+/// `ffn_gate_exps` (tensor 459), `ffn_up_exps` (460) and `ffn_down_exps` (539),
+/// so an early break captured only one of the three and fell back to the
+/// 145 MB default instead of the true 416 MB block.
 fn measure_block_zero_experts<R: Read>(r: &mut R, n_tensors: u64) -> Option<u64> {
     let mut total: u64 = 0;
     let mut counted = 0usize;
-    let mut seen_block_zero = false;
 
     for _ in 0..n_tensors {
         let name = read_string(r)?;
@@ -420,13 +536,8 @@ fn measure_block_zero_experts<R: Read>(r: &mut R, n_tensors: u64) -> Option<u64>
         let is_block_zero_expert =
             name.starts_with("blk.0.ffn_") && name.contains("_exps.");
         if !is_block_zero_expert {
-            // Tensors are listed in block order, so once we pass block 0 we are done.
-            if seen_block_zero && !name.starts_with("blk.0.") {
-                break;
-            }
             continue;
         }
-        seen_block_zero = true;
         match tensor_bytes(elements, dtype) {
             Some(bytes) => {
                 total = total.saturating_add(bytes);

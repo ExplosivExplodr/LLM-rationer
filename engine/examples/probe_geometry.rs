@@ -1,10 +1,13 @@
-//! Reads a real model's geometry and prints the tier decision it would produce.
+//! Reads a real model's geometry and prints the plan it would produce.
 //!
 //! Run with a GGUF path: `cargo run --example probe_geometry <model.gguf>`
+//!
+//! Uses live hardware telemetry (free VRAM via `nvidia-smi`, available RAM via
+//! `/proc/meminfo`) so the plan reflects this machine rather than a guess.
 
 use std::path::Path;
 
-use rationer::tiers::{ModelGeometry, TierPlan};
+use rationer::tiers::{probe_moe_info, ModelGeometry, TierPlan};
 
 fn main() {
     let Some(path) = std::env::args().nth(1) else {
@@ -13,6 +16,7 @@ fn main() {
     };
 
     let geometry = ModelGeometry::probe(Path::new(&path));
+    let moe = probe_moe_info(Path::new(&path));
     println!("path      : {path}");
     println!("measured  : {}", geometry.measured);
     println!("blocks    : {}", geometry.block_count);
@@ -20,12 +24,29 @@ fn main() {
         "block MB  : {}",
         geometry.effective_expert_block_mb()
     );
+    if moe.expert_count > 0 {
+        println!(
+            "experts   : {} total, {} used/token",
+            moe.expert_count, moe.expert_used_count
+        );
+    } else {
+        println!("experts   : unknown (no MoE keys in header)");
+    }
 
-    let plan = TierPlan::with_geometry(10_222, 15_000, geometry);
+    // Real plan for *this* machine: free VRAM and available RAM are probed live.
+    let plan = TierPlan::compute(Path::new(&path));
     println!();
-    println!("with 10222 MB VRAM free and 15000 MB RAM available:");
+    println!(
+        "with {} MB VRAM free and {} MB RAM available (live):",
+        plan.vram_free_mb, plan.ram_avail_mb
+    );
     println!("  pin blocks : 0..{}", plan.l1_expert_blocks);
     println!("  l2 budget  : {} MB", plan.l2_budget_mb);
-    println!("  -ot rule   : {}", plan.offload_regex());
+    let rule = plan.offload_regex();
+    println!(
+        "  -ot rule   : {}",
+        if rule.is_empty() { "<none: all experts on GPU>" } else { &rule }
+    );
     println!("  describe   : {}", plan.describe());
 }
+

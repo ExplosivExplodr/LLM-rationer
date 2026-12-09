@@ -44,6 +44,8 @@ pub struct EngineConfig {
     pub no_prewarm: bool,
     /// Do not spawn a server; assume one is already reachable.
     pub external_server: bool,
+    /// Print the derived `llama-server` arguments and exit without launching.
+    pub print_args: bool,
     /// Test seam: overrides [`READINESS_DEADLINE`] when set.
     readiness_override: Option<Duration>,
 }
@@ -84,7 +86,9 @@ impl EngineConfig {
                 continue;
             }
             match flag {
-                "proxy" | "no-prewarm" | "external" => flags.push((flag.to_string(), None)),
+                "proxy" | "no-prewarm" | "external" | "print-args" => {
+                    flags.push((flag.to_string(), None))
+                }
                 "port" | "listen" => {
                     let value = iter
                         .next()
@@ -134,6 +138,7 @@ impl EngineConfig {
             mode: if has_flag("proxy") { Mode::Proxy } else { Mode::Chat },
             no_prewarm: has_flag("no-prewarm") || external,
             external_server: external,
+            print_args: has_flag("print-args"),
             readiness_override: None,
         })
     }
@@ -204,13 +209,14 @@ pub fn normalize_effort(raw: &str) -> String {
 /// Help text, also used as the body of the usage error.
 pub fn usage(program: &str) -> String {
     format!(
-        "Usage: {program} [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] \
+        "Usage: {program} [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] [--print-args] \
          <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]\n\
          \x20 --proxy       expose an OpenAI-compatible endpoint instead of terminal chat\n\
          \x20 --port        llama-server port (default {DEFAULT_PORT})\n\
          \x20 --listen      port the proxy binds to (defaults to --port)\n\
          \x20 --external    do not spawn a server; use one already running on --port\n\
-         \x20 --no-prewarm  skip the L2 page-cache warm-up pass"
+         \x20 --no-prewarm  skip the L2 page-cache warm-up pass\n\
+         \x20 --print-args  print the derived llama-server command and exit without launching"
     )
 }
 

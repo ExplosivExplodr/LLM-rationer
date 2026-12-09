@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+use rationer::adapt::plan_for;
 use rationer::chat::ChatSession;
 use rationer::config::{EngineConfig, Mode};
 use rationer::error::EngineError;
@@ -11,7 +12,8 @@ use rationer::prewarm;
 use rationer::proxy::Proxy;
 use rationer::render::{self, Output};
 use rationer::server::{self, Server};
-use rationer::tiers::TierPlan;
+use rationer::telemetry::HardwareProfile;
+use rationer::tiers::{ModelProfile, TierPlan};
 
 fn main() -> ExitCode {
     let config = match EngineConfig::from_args(std::env::args()) {
@@ -34,34 +36,72 @@ fn main() -> ExitCode {
 fn run(config: EngineConfig) -> Result<(), EngineError> {
     let mut out: Box<dyn Output> = render::default_sink();
 
-    // Tier planning is skipped for an external server: we did not start it, so
-    // we must not pretend to know how its weights were rationed.
-    let plan = if config.external_server {
+    // `tier` drives the pre-warm budget and the chat banner; `adaptation` decides
+    // the actual launch flags. They are computed from the same probe, but kept
+    // separate so the adaptive strategy can diverge from the static tier split.
+    let (plan, adaptation) = if config.external_server {
         out.line("=== AI-MODEL-RATIONER (EXTERNAL SERVER) ===");
         out.line(&format!(
             "Using llama-server already listening on {}",
             config.endpoint()
         ));
-        TierPlan::from_headroom(0, 0)
+        let hw = HardwareProfile {
+            has_cuda: false,
+            vram_free_mb: 0,
+            vram_total_mb: 0,
+            ram_avail_mb: 0,
+            threads: 1,
+        };
+        let model = ModelProfile::probe(&config.model_path);
+        (
+            TierPlan::from_headroom(0, 0),
+            plan_for(&hw, &model),
+        )
     } else {
         let plan = TierPlan::compute(&config.model_path);
-        out.line("=== AI-MODEL-RATIONER (3-TIER ENGINE) ===");
+        let hw = HardwareProfile::probe();
+        let model = ModelProfile::probe(&config.model_path);
+        let adaptation = plan_for(&hw, &model);
+        out.line("=== AI-MODEL-RATIONER (ADAPTIVE ENGINE) ===");
         out.line(&plan.describe());
         out.line(&format!(
-            "L3 NVMe tier: cold experts + Engram table via mmap | Thinking effort: {}",
-            config.effort
+            "Strategy: {} | hardware: {} MB VRAM free / {} MB total, {} MB RAM, cuda={}",
+            adaptation.strategy.label(),
+            hw.vram_free_mb,
+            hw.vram_total_mb,
+            hw.ram_avail_mb,
+            hw.has_cuda
         ));
+        for note in &adaptation.notes {
+            out.line(&format!("  - {note}"));
+        }
         out.flush();
 
-        if !config.no_prewarm {
+        if !config.no_prewarm && !config.print_args {
             let outcome = prewarm::prewarm(&config.model_path, plan.l2_budget_mb)?;
             out.line(&prewarm::describe(&outcome));
         }
         out.flush();
-        plan
+        (plan, adaptation)
     };
 
-    let mut server = Server::start(&plan, &config)?;
+    // Print the command the planner would launch and exit without starting it.
+    if config.print_args {
+        if config.external_server {
+            out.line("--print-args with --external: no server is spawned, so there are no derived arguments to print.");
+        } else {
+            let args = server::server_args_adaptive(&config, &adaptation);
+            out.line(&format!(
+                "{} {}",
+                config.server_bin.display(),
+                args.join(" ")
+            ));
+        }
+        out.flush();
+        return Ok(());
+    }
+
+    let mut server = Server::start_adaptive(&adaptation, &config)?;
     let client = server::build_client(&config)?;
 
     print!("[Engine] Loading L1/L2 tensors");

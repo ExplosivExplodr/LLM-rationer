@@ -38,6 +38,7 @@
 //! `POST /v1/chat/completions` for any OpenAI-compatible client, streaming and
 //! non-streaming.
 
+pub mod adapt;
 pub mod api;
 pub mod chat;
 pub mod config;
@@ -49,6 +50,7 @@ pub mod server;
 pub mod telemetry;
 pub mod tiers;
 
+pub use adapt::{plan_for, AdaptationPlan, Strategy};
 pub use api::{ChatRequest, ChatResponse, Message, StreamEvent};
 pub use config::{EngineConfig, Mode};
 pub use error::EngineError;

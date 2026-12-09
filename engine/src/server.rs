@@ -22,6 +22,50 @@ pub struct Server {
 }
 
 impl Server {
+    /// Start `llama-server` from an [`AdaptationPlan`] instead of a static
+    /// [`TierPlan`]. This is the adaptive entry point used by `main`.
+    ///
+    /// When `config.external_server` is set, no process is started and the
+    /// existing listener on `config.port` is adopted instead.
+    pub fn start_adaptive(
+        plan: &crate::adapt::AdaptationPlan,
+        config: &EngineConfig,
+    ) -> Result<Self, EngineError> {
+        if config.external_server {
+            return Ok(Server {
+                child: None,
+                config: config.clone(),
+                spawned: false,
+            });
+        }
+
+        let args = server_args_adaptive(config, plan);
+        let threads = telemetry::thread_count();
+
+        println!(
+            "[Engine] Starting llama-server (strategy: {}, -t {threads})...",
+            plan.strategy.label()
+        );
+
+        let child = Command::new(&config.server_bin)
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                EngineError::Server(format!(
+                    "failed to start {}: {e}",
+                    config.server_bin.display()
+                ))
+            })?;
+
+        Ok(Server {
+            child: Some(child),
+            config: config.clone(),
+            spawned: true,
+        })
+    }
+
     /// Start `llama-server` with the offload rule from `plan` and the KV cache
     /// settings the L1 budget assumes.
     ///
@@ -145,6 +189,38 @@ fn stop_child(child: &mut Option<Child>) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+/// Build the `llama-server` command line from an [`AdaptationPlan`].
+///
+/// This is the adaptive counterpart to [`server_args`]: the placement flags
+/// (`-ngl`, `-c`, `--n-cpu-moe`, `--moe-cache-mib`, `-ot`) come from the plan,
+/// while the process-level flags (`-m`, `--port`, `-t`, `-np`, KV type) stay
+/// here. Kept separate so the exact flags are assertable without launching.
+pub fn server_args_adaptive(
+    config: &EngineConfig,
+    plan: &crate::adapt::AdaptationPlan,
+) -> Vec<String> {
+    let threads = telemetry::thread_count().to_string();
+    let mut args = vec![
+        "-m".to_string(),
+        config.model_path.to_string_lossy().into_owned(),
+        "--port".to_string(),
+        config.port.to_string(),
+        "-t".to_string(),
+        threads,
+        "-np".to_string(),
+        "1".to_string(),
+        "--cache-type-k".to_string(),
+        "q8_0".to_string(),
+        "--cache-type-v".to_string(),
+        "q8_0".to_string(),
+        "--no-mmproj-offload".to_string(),
+    ];
+    // Placement flags come from the plan (`-ngl`, `-c`, optional `--n-cpu-moe`,
+    // `--moe-cache-mib`, and a static `-ot` rule when the strategy uses one).
+    args.extend(plan.server_args());
+    args
 }
 
 /// Build the `llama-server` command line from the config and offload rule.

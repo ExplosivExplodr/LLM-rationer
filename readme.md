@@ -83,22 +83,44 @@ given checkpoint (using live VRAM/RAM) with:
 cargo run --example probe_geometry -- /path/to/model.gguf
 ```
 
+## Automatic hardware & model adaptation
+
+The engine adapts its launch flags to the machine and the model it is given.
+A live `HardwareProfile` (free/total VRAM via `nvidia-smi`, available RAM, thread
+count) and a `ModelProfile` (block count, per-block expert size, expert routing,
+context window) feed one pure function, `adapt::plan_for`, which selects a
+strategy:
+
+| Strategy | When | Flags it emits |
+| --- | --- | --- |
+| `cpu-only` | no usable CUDA GPU | `-ngl 0` |
+| `full-gpu` | model weights fit in (90% of) free VRAM | `-ngl 99`, no offload |
+| `moe-cache` | MoE model that spills | `--n-cpu-moe N`, `--moe-cache-mib`, `-ot` |
+| `partial-offload` | dense model that spills | reduced `-ngl` |
+
+Context is chosen from the model's own window: clamped to 8192 on a small GPU,
+stretched toward the model maximum (capped at 32768) when the GPU is roomy
+(≥ 16 GB). The chosen strategy and the reason for it are printed in the banner
+and visible in `--print-args`, so the decision is never a black box.
+
 ## Planning notes
 
 Model geometry is read from the GGUF header rather than assumed. The
 `<arch>.block_count` key gives the real layer count, the per-block expert size is
 summed from the tensor-info table of block 0 using the GGML block layout, and
-`<arch>.expert_count` / `<arch>.expert_used_count` describe how sparse the MoE
-routing is. Anything unparseable falls back to documented defaults so an unusual
-checkpoint still launches on a conservative plan instead of failing to start.
+`<arch>.expert_count` / `<arch>.expert_used_count` / `<arch>.context_length`
+describe how sparse the routing is and how much context the model supports.
+Anything unparseable falls back to documented defaults so an unusual checkpoint
+still launches on a conservative plan instead of failing to start.
 
 ## Roadmap
 
-- Drive llama.cpp's adaptive `--n-cpu-moe` / `--moe-cache-mib` from the measured
-  geometry instead of (or alongside) the static `-ot` rule.
-- A measure-and-tune loop: launch a few candidate splits, benchmark each with
-  `bench_api.py`, and keep the fastest.
-- Read free VRAM more robustly and fail loudly (rather than guessing) when
-  `nvidia-smi` is unavailable.
+- A measure-and-tune loop: launch a few candidate `--n-cpu-moe` /
+  `--moe-cache-mib` values, benchmark each with `bench_api.py`, and keep the
+  fastest. (The current MoE-cache size is arithmetic, not measured.)
+- Multi-GPU awareness: plan per device instead of assuming the first GPU.
+- Fail loudly (rather than guessing) when `nvidia-smi` is present but misbehaves.
+
+
 
 

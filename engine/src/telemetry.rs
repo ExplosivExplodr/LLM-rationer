@@ -57,7 +57,79 @@ pub fn ram_avail_mb_from(meminfo: &str) -> u64 {
     FALLBACK_RAM_AVAIL_MB
 }
 
-/// Cumulative sectors read across whole physical block devices.
+/// Combined GPU memory (free, total) in MB, or `None` when there is no usable
+/// NVIDIA GPU. `nvidia-smi` prints `N/A` for the memory columns on some virtual
+/// or laptop setups even though the process succeeds, so both fields must parse.
+pub fn vram_free_total_mb() -> Option<(u64, u64)> {
+    let out = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_free_total_mb(&stdout)
+}
+
+/// Parse the first line of `nvidia-smi --query-gpu=memory.free,memory.total`
+/// output into `(free, total)` MB. `None` when the fields are unparsable (e.g.
+/// `N/A`) or the total is zero — both mean "no usable GPU".
+pub fn parse_free_total_mb(stdout: &str) -> Option<(u64, u64)> {
+    // One line per GPU; the first GPU is the one we plan around.
+    let line = stdout.lines().next()?;
+    let mut parts = line.split(',');
+    let free = parts.next()?.trim().parse::<u64>().ok()?;
+    let total = parts.next()?.trim().parse::<u64>().ok()?;
+    if total == 0 {
+        return None;
+    }
+    Some((free.min(total), total))
+}
+
+/// A snapshot of the machine's inference-relevant capabilities.
+///
+/// This is the hardware half of the adaptation decision: whether there is a GPU
+/// at all, how much VRAM it has, how much RAM the OS can spare, and how many
+/// worker threads to use. Every field is derived from a live probe with a
+/// conservative fallback, so a missing GPU degrades to a CPU-only profile rather
+/// than aborting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareProfile {
+    /// True when a usable CUDA-capable NVIDIA GPU was detected.
+    pub has_cuda: bool,
+    /// Free VRAM at probe time, in MB (0 when `has_cuda` is false).
+    pub vram_free_mb: u64,
+    /// Total VRAM, in MB (0 when `has_cuda` is false).
+    pub vram_total_mb: u64,
+    /// RAM the kernel reports as available, in MB.
+    pub ram_avail_mb: u64,
+    /// Worker threads to hand `llama-server`.
+    pub threads: usize,
+}
+
+impl HardwareProfile {
+    /// Probe the live machine.
+    pub fn probe() -> Self {
+        match vram_free_total_mb() {
+            Some((free, total)) => HardwareProfile {
+                has_cuda: true,
+                vram_free_mb: free,
+                vram_total_mb: total,
+                ram_avail_mb: ram_avail_mb(),
+                threads: thread_count(),
+            },
+            None => HardwareProfile {
+                has_cuda: false,
+                vram_free_mb: 0,
+                vram_total_mb: 0,
+                ram_avail_mb: ram_avail_mb(),
+                threads: thread_count(),
+            },
+        }
+    }
+}
+
 ///
 /// Whole disks only: partition lines are filtered out by the device-name length
 /// heuristic, so a read is not counted once for `nvme0n1` and again for
@@ -118,6 +190,18 @@ pub fn bytes_read_between(before: u64, after: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_frozen_total_memory_query() {
+        assert_eq!(parse_free_total_mb("5747, 6144\n"), Some((5747, 6144)));
+        assert_eq!(parse_free_total_mb("  5747 ,  6144 \n"), Some((5747, 6144)));
+        // Free above total is clamped to total.
+        assert_eq!(parse_free_total_mb("9999, 6144\n"), Some((6144, 6144)));
+        // N/A columns and a zero total both mean "no usable GPU".
+        assert_eq!(parse_free_total_mb("[N/A], [N/A]\n"), None);
+        assert_eq!(parse_free_total_mb("100, 0\n"), None);
+        assert_eq!(parse_free_total_mb(""), None);
+    }
 
     #[test]
     fn parses_memavailable_field() {

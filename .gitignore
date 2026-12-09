@@ -1,4 +1,10 @@
-./perf_mode.sh
-./bench_engine.sh
-./models/
-./engine/target
+# Local helper scripts (not part of the engine)
+/perf_mode.sh
+/bench_engine.sh
+/bench_api.py
+/benchtiers.py
+
+# Large / external trees that must never be committed
+/models/
+/llama.cpp/
+/engine/target/

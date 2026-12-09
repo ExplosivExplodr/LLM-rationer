@@ -1,0 +1,304 @@
+//! Automatic hardware/model adaptation.
+//!
+//! The tier planner in [`crate::tiers`] answers "how many expert blocks fit in
+//! VRAM". That is only the *small-GPU, MoE* slice of a larger problem: the same
+//! binary should do something sensible on a 24 GB desktop, a 6 GB laptop, and a
+//! CPU-only box, for both Mixture-of-Experts and dense checkpoints.
+//!
+//! This module classifies a (hardware, model) pair into a [`Strategy`] and turns
+//! it into the concrete `llama-server` flags. It is deliberately a *pure*
+//! function over explicit [`HardwareProfile`] and [`ModelProfile`] inputs, so
+//! every regime is unit-testable with synthetic hardware — no GPU required — in
+//! the same style as [`crate::tiers::TierPlan::with_geometry`].
+
+use crate::telemetry::HardwareProfile;
+use crate::tiers::{offload_regex_to_ceiling, ModelProfile};
+
+/// Base VRAM footprint (attention, shared experts, KV cache, CUDA context) in
+/// MB, before any routed-expert weights. Mirrors the tier planner's constant.
+const BASE_FOOTPRINT_MB: u64 = 3750;
+/// Fraction of free VRAM we are willing to fill before spilling to CPU. Leaving
+/// headroom avoids hard OOM during activation/workspace spikes.
+const VRAM_FILL_PCT: u64 = 90;
+/// Fraction of a block's own size charged as VRAM overhead (scales, workspace).
+const BLOCK_OVERHEAD_PCT: u64 = 5;
+/// Context tokens to request when the model's own window is unknown.
+const DEFAULT_CONTEXT: u32 = 8192;
+/// On a large-VRAM box, the ceiling context is stretched toward.
+const MAX_CONTEXT: u32 = 32768;
+/// VRAM (MB) above which we consider the GPU "roomy" and stretch context.
+const ROOMY_VRAM_MB: u64 = 16 * 1024;
+
+/// The high-level placement decision for a model on a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    /// No usable GPU: everything on the CPU.
+    CpuOnly,
+    /// The model fits entirely in VRAM: all layers, no offload.
+    FullGpu,
+    /// MoE model that does not fit: keep experts of the first N layers on CPU
+    /// and let llama.cpp cache the rest (`--n-cpu-moe`, `--moe-cache-mib`).
+    MoECache,
+    /// Dense model that does not fit: offload a prefix of layers to the CPU by
+    /// lowering `-ngl`.
+    PartialOffload,
+}
+
+impl Strategy {
+    /// Short label for logs and banners.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Strategy::CpuOnly => "cpu-only",
+            Strategy::FullGpu => "full-gpu",
+            Strategy::MoECache => "moe-cache",
+            Strategy::PartialOffload => "partial-offload",
+        }
+    }
+}
+
+/// A complete, ready-to-apply plan: the chosen strategy plus the exact knob
+/// values `llama-server` should receive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptationPlan {
+    /// Which placement regime was selected.
+    pub strategy: Strategy,
+    /// Value for `-ngl` (layers offloaded to GPU).
+    pub ngl: u32,
+    /// Value for `-c` (context tokens).
+    pub context: u32,
+    /// Value for `--n-cpu-moe`, when the strategy uses it.
+    pub n_cpu_moe: Option<u32>,
+    /// Value for `--moe-cache-mib`, when the strategy uses it.
+    pub moe_cache_mib: Option<u64>,
+    /// Static `-ot` rule retained for the non-adaptive paths (empty = none).
+    pub ot_rule: String,
+    /// Human-readable explanation of why this plan was chosen.
+    pub notes: Vec<String>,
+}
+
+/// Approximate VRAM cost of one expert block including overhead, in MB.
+fn block_cost_mb(expert_block_mb: u64) -> u64 {
+    expert_block_mb + expert_block_mb * BLOCK_OVERHEAD_PCT / 100
+}
+
+/// Choose a strategy and derive its flags from live hardware + model shape.
+///
+/// This is the whole adaptation policy in one pure function. Order of
+/// consideration matters: no-GPU first (nothing else is possible), then
+/// full-fit (best case), then the MoE vs dense split for models that spill.
+pub fn plan_for(hw: &HardwareProfile, model: &ModelProfile) -> AdaptationPlan {
+    let mut notes = Vec::new();
+    let ctx = choose_context(hw, model);
+
+    // 1) No GPU -> CPU only. `-ngl 0` keeps every layer on the CPU.
+    if !hw.has_cuda || hw.vram_total_mb == 0 {
+        notes.push("no CUDA GPU detected; running fully on the CPU".to_string());
+        return AdaptationPlan {
+            strategy: Strategy::CpuOnly,
+            ngl: 0,
+            context: ctx,
+            n_cpu_moe: None,
+            moe_cache_mib: None,
+            ot_rule: String::new(),
+            notes,
+        };
+    }
+
+    // Usable VRAM after the fixed footprint, and after the fill-margin.
+    let usable = (hw.vram_free_mb * VRAM_FILL_PCT / 100).saturating_sub(BASE_FOOTPRINT_MB);
+    let per_block = block_cost_mb(model.geometry.effective_expert_block_mb());
+    let blocks = model.geometry.block_count;
+
+    // 2) Does the whole model fit in usable VRAM?
+    let expert_bytes_needed = model.total_expert_mb();
+    if expert_bytes_needed <= usable {
+        notes.push(format!(
+            "all {blocks} expert blocks (~{expert_bytes_needed} MB) fit in {usable} MB usable VRAM"
+        ));
+        return AdaptationPlan {
+            strategy: Strategy::FullGpu,
+            ngl: crate::tiers::OFFLOAD_BLOCK_CEILING.max(blocks),
+            context: ctx,
+            n_cpu_moe: None,
+            moe_cache_mib: None,
+            ot_rule: String::new(),
+            notes,
+        };
+    }
+
+    // 3) MoE that spills: keep the blocks that fit on GPU, offload the rest to a
+    //    running expert cache. `--n-cpu-moe N` pins the first N layers' experts
+    //    to the CPU; the cache holds the hottest of the remainder in VRAM.
+    if model.is_moe() {
+        let pinned = if per_block == 0 {
+            0
+        } else {
+            (usable / per_block).min(blocks as u64)
+        };
+        let offloaded = (blocks as u64).saturating_sub(pinned) as u32;
+        let cache_mib = usable;
+        notes.push(format!(
+            "MoE spill: ~{per_block} MB/block, {pinned} of {blocks} blocks fit pinned; \
+             offloading first {offloaded} layers' experts and caching up to {cache_mib} MB"
+        ));
+        return AdaptationPlan {
+            strategy: Strategy::MoECache,
+            ngl: crate::tiers::OFFLOAD_BLOCK_CEILING.max(blocks),
+            context: ctx,
+            n_cpu_moe: Some(offloaded),
+            moe_cache_mib: Some(cache_mib),
+            ot_rule: offload_regex_to_ceiling(pinned as u32, blocks),
+            notes,
+        };
+    }
+
+    // 4) Dense model that spills: offload a prefix of layers so the rest fit.
+    let gpu_layers = if per_block == 0 {
+        0
+    } else {
+        (usable / per_block).min(blocks as u64) as u32
+    };
+    notes.push(format!(
+        "dense spill: offloading a prefix of layers, keeping {gpu_layers} of {blocks} on GPU"
+    ));
+    AdaptationPlan {
+        strategy: Strategy::PartialOffload,
+        ngl: gpu_layers,
+        context: ctx,
+        n_cpu_moe: None,
+        moe_cache_mib: None,
+        ot_rule: String::new(),
+        notes,
+    }
+}
+
+/// Pick a context length: the model's own window, clamped to what is useful,
+/// and stretched on a roomy GPU. Never larger than the model can handle.
+fn choose_context(hw: &HardwareProfile, model: &ModelProfile) -> u32 {
+    let model_max = if model.context_length > 0 {
+        model.context_length
+    } else {
+        DEFAULT_CONTEXT
+    };
+    if hw.vram_total_mb >= ROOMY_VRAM_MB {
+        model_max.min(MAX_CONTEXT)
+    } else {
+        model_max.min(DEFAULT_CONTEXT)
+    }
+}
+
+impl AdaptationPlan {
+    /// Render the plan as `llama-server` arguments (excluding `-m`, `--port`,
+    /// `-t`, `-np`, KV type, which the caller supplies).
+    pub fn server_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "-ngl".to_string(),
+            self.ngl.to_string(),
+            "-c".to_string(),
+            self.context.to_string(),
+        ];
+        if let Some(n) = self.n_cpu_moe {
+            args.push("--n-cpu-moe".to_string());
+            args.push(n.to_string());
+        }
+        if let Some(mib) = self.moe_cache_mib {
+            args.push("--moe-cache-mib".to_string());
+            args.push(mib.to_string());
+        }
+        if !self.ot_rule.is_empty() {
+            args.push("-ot".to_string());
+            args.push(self.ot_rule.clone());
+        }
+        args
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiers::ModelGeometry;
+
+    fn hw(has_cuda: bool, free: u64, total: u64, ram: u64) -> HardwareProfile {
+        HardwareProfile {
+            has_cuda,
+            vram_free_mb: free,
+            vram_total_mb: total,
+            ram_avail_mb: ram,
+            threads: 8,
+        }
+    }
+
+    fn model(blocks: u32, block_mb: u64, experts: u32, used: u32, ctx: u32) -> ModelProfile {
+        ModelProfile {
+            geometry: ModelGeometry {
+                block_count: blocks,
+                expert_block_mb: block_mb,
+                measured: true,
+            },
+            expert_count: experts,
+            expert_used_count: used,
+            context_length: ctx,
+        }
+    }
+
+    #[test]
+    fn no_gpu_is_cpu_only() {
+        let plan = plan_for(&hw(false, 0, 0, 32000), &model(41, 416, 256, 8, 32768));
+        assert_eq!(plan.strategy, Strategy::CpuOnly);
+        assert_eq!(plan.ngl, 0);
+    }
+
+    #[test]
+    fn small_model_on_big_gpu_is_full_gpu() {
+        // 8 blocks * 50 MB = 400 MB, trivially fits in 24 GB.
+        let plan = plan_for(&hw(true, 22000, 24576, 32000), &model(8, 50, 1, 1, 4096));
+        assert_eq!(plan.strategy, Strategy::FullGpu);
+        assert!(plan.ngl >= 8);
+        assert!(plan.n_cpu_moe.is_none());
+    }
+
+    #[test]
+    fn big_moe_on_small_gpu_uses_expert_cache() {
+        // The real Qwen4 shape: 41 blocks * 416 MB = ~17 GB into 6 GB.
+        let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
+        assert_eq!(plan.strategy, Strategy::MoECache);
+        assert!(plan.n_cpu_moe.unwrap() > 0);
+        assert!(plan.moe_cache_mib.unwrap() > 0);
+    }
+
+    #[test]
+    fn big_dense_on_small_gpu_partial_offloads() {
+        // Dense (expert_count == 1): 40 blocks * 200 MB = 8 GB into 6 GB.
+        let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(40, 200, 1, 1, 8192));
+        assert_eq!(plan.strategy, Strategy::PartialOffload);
+        assert!(plan.ngl < 40);
+        assert!(plan.n_cpu_moe.is_none());
+    }
+
+    #[test]
+    fn server_args_encode_the_moe_plan() {
+        let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
+        let args = plan.server_args().join(" ");
+        assert!(args.contains("--n-cpu-moe"), "{args}");
+        assert!(args.contains("--moe-cache-mib"), "{args}");
+    }
+
+    #[test]
+    fn roomy_gpu_stretches_context_capped_to_model() {
+        // Model trained to 32768, roomy GPU -> keep the full window.
+        let plan = plan_for(&hw(true, 22000, 24576, 32000), &model(8, 50, 1, 1, 32768));
+        assert_eq!(plan.context, 32768);
+        // Small GPU -> clamp to the 8192 default.
+        let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
+        assert_eq!(plan.context, 8192);
+    }
+
+    #[test]
+    fn empty_ot_rule_omits_flag() {
+        // FullGpu emits no -ot, so server_args must not contain one.
+        let plan = plan_for(&hw(true, 22000, 24576, 32000), &model(8, 50, 1, 1, 4096));
+        assert!(!plan.server_args().iter().any(|a| a == "-ot"));
+    }
+}
+
+
