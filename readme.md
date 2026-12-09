@@ -58,6 +58,33 @@ endpoint on `--listen` (defaulting to `--port`) that forwards
 `--print-args` prints the exact `llama-server` command the planner would run and
 exits, without starting anything — handy for checking the derived flags.
 
+## Interactive chat
+
+Without `--proxy` the engine drops you into a terminal chat that needs no external
+harness. Everything is live-editable and persisted to
+`~/.config/rationer/chat.conf` (respects `$XDG_CONFIG_HOME`):
+
+| command | effect |
+| --- | --- |
+| `/set <key> <value>` | change `temp`, `top_p`, `top_k`, `min_p`, `penalty`, `max`, `effort`, `model`, `system`, `show_stats` |
+| `/settings` (`/get`) | show every current setting |
+| `/system <prompt>` | set the system prompt (no arg clears it) — context is reset |
+| `/reset` | settings back to defaults |
+| `/save-settings` | persist settings to the config file |
+| `/tiers` | live VRAM/RAM telemetry |
+| `/clear` | clear the conversation |
+| `/save [file]` / `/load <file>` | save / restore a conversation as JSON |
+| `/help`, `/quit` | reference, exit |
+
+The config file is plain `key = value` lines, so a tuned setup reads like:
+
+```
+temperature = 0.3
+top_k = 40
+system = You are a terse coding assistant.
+show_stats = off
+```
+
 ## Layout
 
 The engine is a library plus a thin binary, so every subsystem is unit-testable
