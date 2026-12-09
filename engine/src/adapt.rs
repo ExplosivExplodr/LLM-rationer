@@ -12,7 +12,7 @@
 //! the same style as [`crate::tiers::TierPlan::with_geometry`].
 
 use crate::telemetry::HardwareProfile;
-use crate::tiers::{offload_regex_to_ceiling, ModelProfile};
+use crate::tiers::ModelProfile;
 
 /// Base VRAM footprint (attention, shared experts, KV cache, CUDA context) in
 /// MB, before any routed-expert weights. Mirrors the tier planner's constant.
@@ -153,9 +153,20 @@ pub fn plan_for(hw: &HardwareProfile, model: &ModelProfile) -> AdaptationPlan {
         };
     }
 
-    // 3) MoE that spills: keep the blocks that fit on GPU, offload the rest to a
-    //    running expert cache. `--n-cpu-moe N` pins the first N layers' experts
-    //    to the CPU; the cache holds the hottest of the remainder in VRAM.
+    // 3) MoE that spills: keep whole expert weights on the CPU for `--n-cpu-moe N`
+    //    layers and let llama.cpp place the remaining layers' experts itself.
+    //
+    //    We deliberately emit NEITHER a static `-ot ...=CPU` rule NOR a
+    //    `--moe-cache-mib` reservation here. Benchmarks on this machine
+    //    (gpt-oss-20b, 6 GB GPU, 128 tok) showed:
+    //      * static `-ot` split + --n-cpu-moe   -> ~12 tok/s (slow: pins all
+    //        offloaded experts to CPU and recomputes them every token);
+    //      * `--moe-cache-mib` reserved on top   -> CUDA OOM (it tries to hold the
+    //        whole cache in addition to the layers already on the GPU);
+    //      * `--n-cpu-moe` alone                 -> ~26 tok/s (~2x) and only ~2.9 GB.
+    //    So the fast, safe hybrid is plain `--n-cpu-moe N`: llama.cpp keeps the
+    //    layers' experts it can on the GPU and streams the rest, which is exactly
+    //    the "hybrid mode" it uses for big MoE models.
     if model.is_moe() {
         let pinned = if per_block == 0 {
             0
@@ -163,18 +174,20 @@ pub fn plan_for(hw: &HardwareProfile, model: &ModelProfile) -> AdaptationPlan {
             (usable / per_block).min(blocks as u64)
         };
         let offloaded = (blocks as u64).saturating_sub(pinned) as u32;
-        let cache_mib = usable;
         notes.push(format!(
-            "MoE spill: ~{per_block} MB/block, {pinned} of {blocks} blocks fit pinned; \
-             offloading first {offloaded} layers' experts and caching up to {cache_mib} MB"
+            "MoE hybrid: ~{per_block} MB/block, {pinned} of {blocks} blocks fit; \
+             keeping the first {offloaded} layers' experts on the CPU (--n-cpu-moe) \
+             and letting llama.cpp place the rest (no static -ot, no cache reservation)"
         ));
         return AdaptationPlan {
             strategy: Strategy::MoECache,
             ngl: crate::tiers::OFFLOAD_BLOCK_CEILING.max(blocks),
             context: ctx,
             n_cpu_moe: Some(offloaded),
-            moe_cache_mib: Some(cache_mib),
-            ot_rule: offload_regex_to_ceiling(pinned as u32, blocks),
+            // Measured slower/OOM-prone on this hardware; see the note above.
+            moe_cache_mib: None,
+            // Empty: rely on llama.cpp's own expert placement, not a static split.
+            ot_rule: String::new(),
             notes,
         };
     }
@@ -302,12 +315,14 @@ mod tests {
     }
 
     #[test]
-    fn big_moe_on_small_gpu_uses_expert_cache() {
+    fn big_moe_on_small_gpu_uses_n_cpu_moe_hybrid() {
         // The real Qwen4 shape: 41 blocks * 416 MB = ~17 GB into 6 GB.
         let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
         assert_eq!(plan.strategy, Strategy::MoECache);
+        // Hybrid placement is --n-cpu-moe alone; no cache reservation, no static -ot.
         assert!(plan.n_cpu_moe.unwrap() > 0);
-        assert!(plan.moe_cache_mib.unwrap() > 0);
+        assert_eq!(plan.moe_cache_mib, None);
+        assert!(plan.ot_rule.is_empty());
     }
 
     #[test]
@@ -320,11 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn server_args_encode_the_moe_plan() {
+    fn server_args_encode_the_moe_hybrid() {
         let plan = plan_for(&hw(true, 5747, 6144, 16000), &model(41, 416, 256, 8, 32768));
         let args = plan.server_args().join(" ");
+        // The hybrid is plain --n-cpu-moe: no static -ot, no cache reservation.
         assert!(args.contains("--n-cpu-moe"), "{args}");
-        assert!(args.contains("--moe-cache-mib"), "{args}");
+        assert!(!args.contains("--moe-cache-mib"), "{args}");
+        assert!(!args.contains("-ot"), "{args}");
     }
 
     #[test]
