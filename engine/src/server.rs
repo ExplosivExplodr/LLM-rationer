@@ -311,7 +311,12 @@ mod tests {
     fn readiness_fails_fast_on_a_dead_child() {
         // `sleep` stands in for a server that dies mid-load; try_wait must see
         // the exited status so readiness errors instead of spinning to deadline.
-        let config = config_with(&["/bin/sleep", "/m"]);
+        //
+        // `--port 1` matters: these tests probe the health URL, and the default
+        // port (8089) may be answering a real server on a developer's machine, in
+        // which case readiness would wrongly succeed. Port 1 is privileged, so no
+        // userspace server binds it and the connection is refused deterministically.
+        let config = config_with(&["/bin/sleep", "/m", "--port", "1"]);
         let mut server = Server::start(&TierPlan::from_headroom(8000, 20_000), &config).unwrap();
         assert!(server.is_spawned());
 
@@ -332,7 +337,7 @@ mod tests {
         // A live child that never serves HTTP must reach the deadline and time
         // out rather than hang. `sleep 30` stays up for the whole window, so the
         // dead-child path cannot mask the timeout path.
-        let config = config_with(&["/bin/sleep", "/m"])
+        let config = config_with(&["/bin/sleep", "/m", "--port", "1"])
             .with_readiness_deadline(Duration::from_millis(400));
         let plan = TierPlan::from_headroom(8000, 20_000);
         let mut server = Server::start(&plan, &config).expect("sleep is spawnable");
