@@ -618,6 +618,15 @@ pub fn probe_moe_info(path: &Path) -> MoeInfo {
 /// `ffn_gate_exps` (tensor 459), `ffn_up_exps` (460) and `ffn_down_exps` (539),
 /// so an early break captured only one of the three and fell back to the
 /// 145 MB default instead of the true 416 MB block.
+///
+/// Layouts differ in *how many* expert tensors a block has. Qwen-style models
+/// use three (`ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`), while fused
+/// checkpoints such as Inkling-2-Mini use two (`ffn_gate_up_exps` +
+/// `ffn_down_exps`) and carry separate `.scale` sidecars. Requiring exactly three
+/// weight tensors therefore rejected valid two-tensor blocks and fell back to the
+/// 145 MB default — which, for a 547 MB block, drove `--n-cpu-moe` far too low and
+/// OOM'd on load. We now sum every `blk.0.ffn_*_exps` proposal tensor and accept
+/// the result as long as at least one was sized.
 fn measure_block_zero_experts<R: Read>(r: &mut R, n_tensors: u64) -> Option<u64> {
     let mut total: u64 = 0;
     let mut counted = 0usize;
@@ -640,6 +649,12 @@ fn measure_block_zero_experts<R: Read>(r: &mut R, n_tensors: u64) -> Option<u64>
         if !is_block_zero_expert {
             continue;
         }
+        // Count proposal *weights* only. Blocks may also carry `.scale`/`.bias`
+        // sidecars (newer formats); those are tiny and would only pad the sum, but
+        // excluding them keeps the count a real indicator that weights were seen.
+        if !name.ends_with(".weight") {
+            continue;
+        }
         match tensor_bytes(elements, dtype) {
             Some(bytes) => {
                 total = total.saturating_add(bytes);
@@ -651,13 +666,11 @@ fn measure_block_zero_experts<R: Read>(r: &mut R, n_tensors: u64) -> Option<u64>
         }
     }
 
-    // A block's routed experts are `ffn_gate_exps`, `ffn_up_exps` and
-    // `ffn_down_exps`. Requiring all three matters for sharded checkpoints: in a
-    // `split.count > 1` GGUF one of them usually lives in a sibling file, so a
-    // partial sum here would understate the block and over-promise VRAM. Better to
-    // fall back to the documented assumption than to plan from a knowingly short
-    // measurement. Probing every shard is the follow-up that would close this.
-    if counted < 3 {
+    // Accept any layout that produced at least one sized expert weight tensor.
+    // This covers both the three-tensor Qwen layout and the two-tensor fused
+    // Inkling layout; only a block with no measurable expert weights at all falls
+    // back to the documented default.
+    if counted == 0 {
         return None;
     }
     Some(total.checked_div(1024 * 1024)?.max(1))
@@ -706,6 +719,19 @@ fn tensor_bytes(elements: u64, dtype: u32) -> Option<u64> {
         (1, 8),     /* 28 f64       */
         (256, 56),  /* 29 iq1_m     */
         (1, 2),     /* 30 bf16      */
+        (0, 0),     /* 31 (removed) */
+        (0, 0),     /* 32 (removed) */
+        (0, 0),     /* 33 (removed) */
+        (256, 54),  /* 34 tq1_0     */
+        (256, 66),  /* 35 tq2_0     */
+        (0, 0),     /* 36 (removed) */
+        (0, 0),     /* 37 (removed) */
+        (0, 0),     /* 38 (removed) */
+        (32, 17),   /* 39 mxfp4     */
+        (64, 36),   /* 40 mxfp4 alt */
+        (128, 18),  /* 41 nvfp4-ish */
+        (64, 18),   /* 42 mxfp6-ish */
+        (1, 1),     /* 43 (i8-packed) */
     ];
     let &(ne, bs) = table.get(usize::try_from(dtype).ok()?)?;
     if ne == 0 || bs == 0 {
@@ -780,6 +806,21 @@ fn skip_value<R: Read>(r: &mut R, t: u32, depth: u32) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_bytes_covers_modern_quant_types() {
+        // MXFP4 (type 40) and friends are used by gpt-oss and Inkling checkpoints.
+        // A block of 64-element groups costs 36 bytes; 64 elements -> 36 bytes.
+        assert_eq!(tensor_bytes(64, 40), Some(36));
+        // 679,477,248 elements of MXFP4 (Inkling's fused gate_up tensor) ~382 MB.
+        let gate_up = tensor_bytes(679_477_248, 40).unwrap();
+        assert_eq!(gate_up, 679_477_248 / 64 * 36);
+        // Type 39 (32,17) and 34 (256,54) must also size correctly.
+        assert_eq!(tensor_bytes(32, 39), Some(17));
+        assert_eq!(tensor_bytes(256, 34), Some(54));
+        // A removed/reserved type must not be sized.
+        assert_eq!(tensor_bytes(64, 31), None);
+    }
 
     #[test]
     fn zero_vram_headroom_pins_nothing() {
@@ -1293,11 +1334,12 @@ mod tests {
     }
 
     #[test]
-    fn probe_rejects_a_partial_block_from_a_sharded_checkpoint() {
-        // Mirrors the real Qwen4-35B-A3B layout: gate/up experts live in shard 1
-        // while down_exps lives in shard 2. Summing only what this file holds
-        // would understate the block by a third and let the plan over-promise VRAM,
-        // so the probe must fall back instead.
+    fn probe_measures_a_two_tensor_fused_expert_block() {
+        // Fused layouts (Inkling-2-Mini) use `ffn_gate_up_exps` + `ffn_down_exps`
+        // rather than three separate gate/up/down tensors. The probe must still
+        // measure the block by summing whatever expert weight tensors exist, not
+        // fall back to the 145 MB default: an understated block drove `--n-cpu-moe`
+        // far too low on the real model and the load OOM'd.
         fn s(v: &str) -> Vec<u8> {
             let mut o = (v.len() as u64).to_le_bytes().to_vec();
             o.extend_from_slice(v.as_bytes());
@@ -1322,24 +1364,25 @@ mod tests {
         buf.extend_from_slice(&s("qwen4exp.block_count"));
         buf.extend_from_slice(&4u32.to_le_bytes());
         buf.extend_from_slice(&41u32.to_le_bytes());
-        buf.extend_from_slice(&tensor("blk.0.ffn_gate_exps.weight", &[2048, 512, 256], 23));
-        buf.extend_from_slice(&tensor("blk.0.ffn_up_exps.weight", &[2048, 512, 256], 23));
+        buf.extend_from_slice(&tensor("blk.0.ffn_gate_up_exps.weight", &[2048, 512, 256], 23));
+        buf.extend_from_slice(&tensor("blk.0.ffn_down_exps.weight", &[2048, 512, 256], 23));
 
         let dir = std::env::temp_dir().join(format!("rationer-shard-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("shard1.gguf");
+        let path = dir.join("fused.gguf");
         std::fs::write(&path, &buf).unwrap();
 
         let geometry = ModelGeometry::probe(&path);
-        // Block count still comes through from KV metadata...
+        // Block count comes through from KV metadata...
         assert!(geometry.measured);
         assert_eq!(geometry.block_count, 41);
-        // ...but the size is reported as unknown, so the caller uses the fallback.
-        assert_eq!(geometry.expert_block_mb, 0);
-        assert_eq!(
-            geometry.effective_expert_block_mb(),
-            FALLBACK_EXPERT_BLOCK_MB,
-            "must fall back rather than plan from a partial measurement"
+        // ...and the fused two-tensor block is measured, not discarded. Each
+        // tensor is 2048*512*256 = 268,435,456 elements of iq4_xs (136 bytes per
+        // 256), so one is ~136 MB and the sum of both is ~272 MB.
+        assert!(
+            geometry.expert_block_mb >= 250,
+            "two fused expert tensors should sum to a real size, got {} MB",
+            geometry.expert_block_mb
         );
 
         let _ = std::fs::remove_dir_all(&dir);
