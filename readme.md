@@ -45,6 +45,7 @@ from the model's real per-block expert size and the current free VRAM.
 
 ```
 engine [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] [--print-args] \
+       [--lora PATH] [--system S] \
        <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]
 ```
 
@@ -57,6 +58,17 @@ endpoint on `--listen` (defaulting to `--port`) that forwards
 
 `--print-args` prints the exact `llama-server` command the planner would run and
 exits, without starting anything — handy for checking the derived flags.
+
+`--lora PATH` applies a LoRA adapter (a `.gguf` in llama.cpp's adapter format).
+It is repeatable, and `PATH:SCALE` tunes the adapter strength (emitted as
+`--lora-scaled`). The adapter must target the same architecture as the model;
+`--print-args` shows exactly what will be loaded.
+
+`--system "text"` (or `--system @file.txt`) sets a **server-side** system prompt.
+It is applied through the model's chat template, so *every* client — the built-in
+chat and anything hitting the proxy — sees it. Use it to prime the model for a
+task (e.g. a coding primer), which is often a bigger quality win than any sampler
+tweak.
 
 ## Interactive chat
 

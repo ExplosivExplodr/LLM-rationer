@@ -220,7 +220,52 @@ pub fn server_args_adaptive(
     // Placement flags come from the plan (`-ngl`, `-c`, optional `--n-cpu-moe`,
     // `--moe-cache-mib`, and a static `-ot` rule when the strategy uses one).
     args.extend(plan.server_args());
+
+    // LoRA adapters. A `path:scale` value goes through `--lora-scaled` so the
+    // adapter strength can be tuned; a bare path uses `--lora`.
+    for lora in &config.loras {
+        match lora.rsplit_once(':') {
+            Some((path, scale))
+                if !scale.is_empty()
+                    && scale.parse::<f32>().is_ok()
+                    && path.ends_with(".gguf") =>
+            {
+                args.push("--lora-scaled".to_string());
+                args.push(format!("{path}:{scale}"));
+            }
+            _ => {
+                args.push("--lora".to_string());
+                args.push(lora.clone());
+            }
+        }
+    }
+
+    // Server-side system prompt, applied through the chat template so every
+    // client (proxy and chat) sees it.
+    if let Some(system) = &config.system_prompt {
+        args.push("--chat-template-kwargs".to_string());
+        args.push(format!("{{\"system\":{}}}", json_string(system)));
+    }
     args
+}
+
+/// Encode `s` as a JSON string literal (quotes, backslashes, control chars).
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Build the `llama-server` command line from the config and offload rule.
@@ -359,6 +404,85 @@ mod tests {
         assert!(err.to_string().contains("did not become ready"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(20));
         server.shutdown();
+    }
+
+    #[test]
+    fn lora_flags_are_parsed_and_forwarded() {
+        let cfg = config_with(&[
+            "/bin/llama-server",
+            "/m.gguf",
+            "--lora",
+            "/a/one.gguf",
+            "--lora",
+            "/b/two.gguf:0.7",
+        ]);
+        assert_eq!(cfg.loras, vec!["/a/one.gguf", "/b/two.gguf:0.7"]);
+
+        let plan = crate::adapt::plan_for(
+            &crate::telemetry::HardwareProfile {
+                has_cuda: false,
+                vram_free_mb: 0,
+                vram_total_mb: 0,
+                ram_avail_mb: 32000,
+                threads: 4,
+            },
+            &crate::tiers::ModelProfile {
+                geometry: crate::tiers::ModelGeometry {
+                    block_count: 8,
+                    expert_block_mb: 10,
+                    measured: true,
+                },
+                expert_count: 1,
+                expert_used_count: 1,
+                context_length: 4096,
+                file_size_mb: 100,
+            },
+        );
+        let args = server_args_adaptive(&cfg, &plan).join(" ");
+        // A bare path uses --lora; `path:scale` becomes --lora-scaled.
+        assert!(args.contains("--lora /a/one.gguf"), "{args}");
+        assert!(args.contains("--lora-scaled /b/two.gguf:0.7"), "{args}");
+    }
+
+    #[test]
+    fn system_prompt_becomes_chat_template_kwargs() {
+        let cfg = config_with(&["/bin/llama-server", "/m.gguf", "--system", "You are terse."]);
+        assert_eq!(cfg.system_prompt.as_deref(), Some("You are terse."));
+        let plan = crate::adapt::plan_for(
+            &crate::telemetry::HardwareProfile {
+                has_cuda: false,
+                vram_free_mb: 0,
+                vram_total_mb: 0,
+                ram_avail_mb: 32000,
+                threads: 4,
+            },
+            &crate::tiers::ModelProfile {
+                geometry: crate::tiers::ModelGeometry {
+                    block_count: 8,
+                    expert_block_mb: 10,
+                    measured: true,
+                },
+                expert_count: 1,
+                expert_used_count: 1,
+                context_length: 4096,
+                file_size_mb: 100,
+            },
+        );
+        let args: Vec<String> = server_args_adaptive(&cfg, &plan);
+        let idx = args
+            .iter()
+            .position(|a| a == "--chat-template-kwargs")
+            .expect("flag present");
+        assert_eq!(args[idx + 1], r#"{"system":"You are terse."}"#);
+    }
+
+    #[test]
+    fn json_string_escapes_specials() {
+        assert_eq!(json_string("plain"), r#""plain""#);
+        assert_eq!(json_string("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(json_string("l1\nl2"), r#""l1\nl2""#);
+        // A control char is \u-escaped.
+        assert_eq!(json_string("\u{1}"), r#""\u0001""#);
     }
 
     #[test]

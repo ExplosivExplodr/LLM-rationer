@@ -46,6 +46,11 @@ pub struct EngineConfig {
     pub external_server: bool,
     /// Print the derived `llama-server` arguments and exit without launching.
     pub print_args: bool,
+    /// LoRA adapter GGUF paths (each optionally with `:scale`), passed to `--lora`.
+    pub loras: Vec<String>,
+    /// System prompt applied server-side via `--chat-template-kwargs`, so every
+    /// client (proxy and chat) gets it. `None` when unset.
+    pub system_prompt: Option<String>,
     /// Test seam: overrides [`READINESS_DEADLINE`] when set.
     readiness_override: Option<Duration>,
 }
@@ -89,7 +94,7 @@ impl EngineConfig {
                 "proxy" | "no-prewarm" | "external" | "print-args" => {
                     flags.push((flag.to_string(), None))
                 }
-                "port" | "listen" => {
+                "port" | "listen" | "lora" | "system" => {
                     let value = iter
                         .next()
                         .ok_or_else(|| EngineError::Usage(format!("--{flag} requires a value")))?;
@@ -139,6 +144,15 @@ impl EngineConfig {
             no_prewarm: has_flag("no-prewarm") || external,
             external_server: external,
             print_args: has_flag("print-args"),
+            loras: flags
+                .iter()
+                .filter(|(k, _)| k == "lora")
+                .filter_map(|(_, v)| v.clone())
+                .collect(),
+            system_prompt: match flag_value("system") {
+                Some(raw) => Some(resolve_prompt(&raw)?),
+                None => None,
+            },
             readiness_override: None,
         })
     }
@@ -196,6 +210,19 @@ impl EngineConfig {
     }
 }
 
+/// Resolve a `--system` value: `@path` reads the prompt from a file, anything else
+/// is taken literally. Reading a file lets a long coding primer live on disk
+/// instead of in the command line.
+pub fn resolve_prompt(raw: &str) -> Result<String, EngineError> {
+    if let Some(path) = raw.strip_prefix('@') {
+        std::fs::read_to_string(path)
+            .map(|body| body.trim_end().to_string())
+            .map_err(|e| EngineError::Usage(format!("--system @{path}: {e}")))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
 /// Clamp free-form effort input to the values upstream accepts.
 pub fn normalize_effort(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -216,7 +243,9 @@ pub fn usage(program: &str) -> String {
          \x20 --listen      port the proxy binds to (defaults to --port)\n\
          \x20 --external    do not spawn a server; use one already running on --port\n\
          \x20 --no-prewarm  skip the L2 page-cache warm-up pass\n\
-         \x20 --print-args  print the derived llama-server command and exit without launching"
+         \x20 --print-args  print the derived llama-server command and exit without launching\n\
+         \x20 --lora PATH   LoRA adapter .gguf to apply (repeatable; PATH:SCALE tunes strength)\n\
+         \x20 --system S    server-side system prompt (use @file to read it from disk)"
     )
 }
 
