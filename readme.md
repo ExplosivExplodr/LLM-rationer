@@ -4,7 +4,7 @@ __A llama.cpp wrapper that fits bigger models onto a small GPU.__
 
 This project is a thin Rust wrapper around
 [`llama.cpp`](https://github.com/ggml-org/llama.cpp). It does **not** implement its
-own inference or memory engine — it reads a `.gguf` model's geometry and the
+own inference or memory engine --- it reads a `.gguf` model's geometry and the
 machine's available VRAM/RAM, derives a sensible split of the model across GPU and
 CPU, then launches `llama-server` with the matching flags. Around that launch it
 adds a terminal chat client, an OpenAI-compatible proxy, page-cache pre-warming,
@@ -13,10 +13,10 @@ and a benchmark helper.
 The mental model is a three-tier cache, but the tiers are provided by llama.cpp and
 the operating system, not reimplemented here:
 
-- **L1 — VRAM:** attention/shared weights, the KV cache, and as many routed-expert
+- **L1 --- VRAM:** attention/shared weights, the KV cache, and as many routed-expert
   blocks as free VRAM allows.
-- **L2 — system RAM:** the remaining expert weights, kept hot in the page cache.
-- **L3 — NVMe:** cold weights the kernel still has to page in on demand.
+- **L2 --- system RAM:** the remaining expert weights, kept hot in the page cache.
+- **L3 --- NVMe:** cold weights the kernel still has to page in on demand.
 
 ## What it actually drives
 
@@ -33,7 +33,7 @@ blocks `0..N` on the GPU and pushes the rest to the CPU. The number `N` is deriv
 from the model's real per-block expert size and the current free VRAM.
 
 > **Note on the offload mechanism.** For a Mixture-of-Experts model that does not
-> fit, the planner uses llama.cpp's own hybrid placement — `--n-cpu-moe N` —
+> fit, the planner uses llama.cpp's own hybrid placement --- `--n-cpu-moe N` ---
 > which keeps the first N layers' experts on the CPU and lets llama.cpp place the
 > rest. It deliberately does **not** emit a static `-ot ...=CPU` split or a
 > `--moe-cache-mib` reservation: measured on a 6 GB GPU, the static split ran
@@ -132,15 +132,13 @@ and visible in `--print-args`, so the decision is never a black box.
 
 ## Planning notes
 
-Model geometry is read from the GGUF header rather than assumed. The
+Model geometry is read from the GGUF header. The
 `<arch>.block_count` key gives the real layer count, the per-block expert size is
 summed from the tensor-info table of block 0 using the GGML block layout, and
 `<arch>.expert_count` / `<arch>.expert_used_count` / `<arch>.context_length`
 describe how sparse the routing is and how much context the model supports.
 Anything unparseable falls back to documented defaults so an unusual checkpoint
 still launches on a conservative plan instead of failing to start.
-
-## Roadmap
 
 - A measure-and-tune loop: launch a few candidate `--n-cpu-moe N` values,
   benchmark each with `bench_api.py`, and keep the fastest (the current N is
