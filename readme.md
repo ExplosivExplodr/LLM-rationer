@@ -24,22 +24,23 @@ the operating system, not reimplemented here:
 `llama-server` command line for your model + hardware, then run it:
 
 ```
-llama-server -m model.gguf --port <p> -ngl 99 -t <threads> -np 1 -c 8192 \
-             --cache-type-k q8_0 --cache-type-v q8_0 -ot <offload-rule>
+llama-server -m model.gguf --port <p> --cache-type-k q8_0 --cache-type-v q8_0 \
+             <strategy flags>
 ```
 
-The `-ot` (override-tensor) rule is the planner's main output: it keeps expert
-blocks `0..N` on the GPU and pushes the rest to the CPU. The number `N` is derived
-from the model's real per-block expert size and the current free VRAM.
+The strategy decides the placement flags. For a Mixture-of-Experts model that does
+not fit in VRAM, they are `-ngl 100 -c <ctx> --n-cpu-moe N`: llama.cpp keeps the
+first `N` layers' experts on the CPU and places the rest itself. For a model that
+fits entirely, it is simply `-ngl 99` with no offload. `--print-args` shows the
+exact command for your model and machine.
 
-> **Note on the offload mechanism.** For a Mixture-of-Experts model that does not
-> fit, the planner uses llama.cpp's own hybrid placement --- `--n-cpu-moe N` ---
-> which keeps the first N layers' experts on the CPU and lets llama.cpp place the
-> rest. It deliberately does **not** emit a static `-ot ...=CPU` split or a
-> `--moe-cache-mib` reservation: measured on a 6 GB GPU, the static split ran
-> ~2× slower (experts recomputed from CPU every token) and the cache reservation
-> OOM'd by holding its full budget on top of the GPU layers. Plain `--n-cpu-moe`
-> was both faster and safer (qwen4-35B 21 → 34 tok/s; gpt-oss-20b 12 → 26 tok/s).
+> **Why `--n-cpu-moe` and not `-ot` or `--moe-cache-mib`.** An earlier version
+> emitted a static `-ot ...=CPU` override (plus a `--moe-cache-mib` reservation).
+> Measured on a 6 GB GPU, the static split ran ~2× slower — it pins *all* experts
+> of the offloaded layers to the CPU and recomputes them every token — and the
+> cache reservation OOM'd by holding its full budget on top of the GPU layers.
+> Plain `--n-cpu-moe` was both faster and safer: qwen4-35B went 21 → 34 tok/s and
+> gpt-oss-20b 12 → 26 tok/s.
 
 ## Usage
 
@@ -106,7 +107,8 @@ and reusable:
 | --- | --- |
 | `config` | argument parsing, ports, effort level, endpoint URLs |
 | `telemetry` | free VRAM (`nvidia-smi`) and RAM (`MemAvailable`), disk throughput |
-| `tiers` | the planning policy: how many expert blocks to pin, L2 budget, `-ot` rule |
+| `adapt` | the strategy planner: hardware + model profile → placement flags |
+| `tiers` | model geometry probing and the L2 pre-warm budget |
 | `prewarm` | pre-faulting model bytes into the page cache before launch |
 | `server` | spawning and supervising `llama-server`, readiness polling |
 | `api` | OpenAI request/response types, SSE decoding, stream aggregation |
@@ -152,12 +154,11 @@ describe how sparse the routing is and how much context the model supports.
 Anything unparseable falls back to documented defaults so an unusual checkpoint
 still launches on a conservative plan instead of failing to start.
 
+## Roadmap
+
 - A measure-and-tune loop: launch a few candidate `--n-cpu-moe N` values,
   benchmark each with `bench_api.py`, and keep the fastest (the current N is
   arithmetic from block size, not measured).
 - Multi-GPU awareness: plan per device instead of assuming the first GPU.
 - Fail loudly (rather than guessing) when `nvidia-smi` is present but misbehaves.
-
-
-
-
+- `install.sh` exists but is not yet documented here; fold it into the Usage section.
