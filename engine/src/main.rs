@@ -61,7 +61,8 @@ fn run(config: EngineConfig) -> Result<(), EngineError> {
         let plan = TierPlan::compute(&config.model_path);
         let hw = HardwareProfile::probe();
         let model = ModelProfile::probe(&config.model_path);
-        let adaptation = plan_for(&hw, &model);
+        let adaptation = plan_for(&hw, &model)
+            .with_overrides(config.ctx_override, config.n_cpu_moe_override);
         out.line("=== AI-MODEL-RATIONER (ADAPTIVE ENGINE) ===");
         out.line(&plan.describe());
         out.line(&format!(

@@ -51,6 +51,16 @@ pub struct EngineConfig {
     /// System prompt applied server-side via `--chat-template-kwargs`, so every
     /// client (proxy and chat) gets it. `None` when unset.
     pub system_prompt: Option<String>,
+    /// Explicit context size, overriding the planner's choice.
+    pub ctx_override: Option<u32>,
+    /// Explicit `--n-cpu-moe` value, overriding the planner's arithmetic.
+    pub n_cpu_moe_override: Option<u32>,
+    /// Speculative decoding type (`ngram-simple`, `draft-mtp`, `none`, ...).
+    pub spec_type: Option<String>,
+    /// Draft/MTP model path for speculative decoding (`-md`).
+    pub spec_draft_model: Option<String>,
+    /// Tokens to draft ahead (`--spec-draft-n-max`).
+    pub spec_draft_n_max: Option<u32>,
     /// Test seam: overrides [`READINESS_DEADLINE`] when set.
     readiness_override: Option<Duration>,
 }
@@ -94,7 +104,8 @@ impl EngineConfig {
                 "proxy" | "no-prewarm" | "external" | "print-args" => {
                     flags.push((flag.to_string(), None))
                 }
-                "port" | "listen" | "lora" | "system" => {
+                "port" | "listen" | "lora" | "system" | "ctx" | "n-cpu-moe" | "spec-type"
+                | "spec-draft" | "spec-draft-n-max" => {
                     let value = iter
                         .next()
                         .ok_or_else(|| EngineError::Usage(format!("--{flag} requires a value")))?;
@@ -153,6 +164,11 @@ impl EngineConfig {
                 Some(raw) => Some(resolve_prompt(&raw)?),
                 None => None,
             },
+            ctx_override: parse_opt_u32(flag_value("ctx"), "ctx")?,
+            n_cpu_moe_override: parse_opt_u32(flag_value("n-cpu-moe"), "n-cpu-moe")?,
+            spec_type: flag_value("spec-type"),
+            spec_draft_model: flag_value("spec-draft"),
+            spec_draft_n_max: parse_opt_u32(flag_value("spec-draft-n-max"), "spec-draft-n-max")?,
             readiness_override: None,
         })
     }
@@ -210,6 +226,18 @@ impl EngineConfig {
     }
 }
 
+/// Parse an optional numeric flag, giving a clear message when malformed.
+fn parse_opt_u32(value: Option<String>, name: &str) -> Result<Option<u32>, EngineError> {
+    match value {
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map(Some)
+            .map_err(|_| EngineError::Usage(format!("--{name} must be a number, got {raw}"))),
+        None => Ok(None),
+    }
+}
+
 /// Resolve a `--system` value: `@path` reads the prompt from a file, anything else
 /// is taken literally. Reading a file lets a long coding primer live on disk
 /// instead of in the command line.
@@ -245,7 +273,12 @@ pub fn usage(program: &str) -> String {
          \x20 --no-prewarm  skip the L2 page-cache warm-up pass\n\
          \x20 --print-args  print the derived llama-server command and exit without launching\n\
          \x20 --lora PATH   LoRA adapter .gguf to apply (repeatable; PATH:SCALE tunes strength)\n\
-         \x20 --system S    server-side system prompt (use @file to read it from disk)"
+         \x20 --system S    server-side system prompt (use @file to read it from disk)\n\
+         \x20 --ctx N       context size, overriding the planner's choice\n\
+         \x20 --n-cpu-moe N keep the first N layers' experts on the CPU (tuning override)\n\
+         \x20 --spec-type T speculative decoding: ngram-simple (no draft) or draft-mtp\n\
+         \x20 --spec-draft F draft/MTP model .gguf (required by draft-mtp)\n\
+         \x20 --spec-draft-n-max N tokens to draft ahead (default 3; try 2 for MTP)"
     )
 }
 

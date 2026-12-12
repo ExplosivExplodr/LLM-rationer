@@ -46,7 +46,8 @@ exact command for your model and machine.
 
 ```
 engine [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] [--print-args] \
-       [--lora PATH] [--system S] \
+       [--lora PATH] [--system S] [--ctx N] [--n-cpu-moe N] \
+       [--spec-type T] [--spec-draft F] [--spec-draft-n-max N] \
        <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]
 ```
 
@@ -70,6 +71,49 @@ It is applied through the model's chat template, so *every* client — the built
 chat and anything hitting the proxy — sees it. Use it to prime the model for a
 task (e.g. a coding primer), which is often a bigger quality win than any sampler
 tweak.
+
+`--ctx N` overrides the planner's context size, and `--n-cpu-moe N` overrides the
+layer split. Both exist because the planner's numbers are arithmetic; these are
+for tuning against your own measurements, and the override shows up as a note in
+`--print-args`.
+
+The default split is calibrated rather than guessed. Sweeping `--n-cpu-moe` on a
+6 GB RTX 3060 with Qwen4-35B-A3B UD-IQ4_XS (436 MB/block, 41 blocks):
+
+| `--n-cpu-moe` | result |
+| --- | --- |
+| 30, 32 | **CUDA OOM** (needed 6175 MB of 6144 MB) |
+| 33 | 40.7 tok/s (best measured) |
+| 34 | 39.6 tok/s warm — **the planner's default** |
+| 38 | 38.2 tok/s warm — the previous, too-conservative default |
+| 40 | 36.7 tok/s |
+
+Fewer experts on the CPU is monotonically faster until the VRAM cliff just below
+34, so the planner targets the fast side while keeping a 512 MB guard against that
+cliff. The optimum shifts with VRAM and block size, which is why `--n-cpu-moe` is
+exposed.
+
+### Speculative decoding
+
+`--spec-type T` enables speculative decoding, `--spec-draft F` supplies the draft
+model, and `--spec-draft-n-max N` sets how many tokens to draft ahead.
+
+Measured on a 6 GB RTX 3060 Max-Q with Qwen4-35B-A3B UD-IQ4_XS (natural prose /
+repetitive counting):
+
+| Configuration | natural | repetitive | VRAM |
+| --- | ---: | ---: | ---: |
+| baseline (no spec) | **37.6 tok/s** | 16.3 tok/s | 3.4 GB |
+| `--spec-type ngram-simple` | 37.7 | **19.9** | 3.4 GB |
+| `--spec-draft mtp-Q4_K --spec-type draft-mtp --spec-draft-n-max 2` | 16.7 | 23.4 | 5.1 GB |
+
+`ngram-simple` needs no draft file and costs no VRAM: it is a free ~20% on
+repetitive/structured output and neutral on prose. The MTP draft head is the same
+mechanism Strata uses, but on a 6 GB card its **+1.8 GB of VRAM squeezes the expert
+cache**: draft acceptance measured 48% on prose (mean length 1.9) versus 90%+ on
+repetitive text (2.8), so prose got ~2× *slower* while structured output improved.
+On a card with VRAM to spare, or with a larger host-RAM working set, the MTP route
+is likely a win — measure before relying on it.
 
 ## Interactive chat
 
@@ -156,9 +200,8 @@ still launches on a conservative plan instead of failing to start.
 
 ## Roadmap
 
-- A measure-and-tune loop: launch a few candidate `--n-cpu-moe N` values,
-  benchmark each with `bench_api.py`, and keep the fastest (the current N is
-  arithmetic from block size, not measured).
 - Multi-GPU awareness: plan per device instead of assuming the first GPU.
 - Fail loudly (rather than guessing) when `nvidia-smi` is present but misbehaves.
 - `install.sh` exists but is not yet documented here; fold it into the Usage section.
+- Auto-calibration: the MoE reserve is now a measured constant for one 6 GB card.
+  A short built-in sweep on first run would fit it to any machine instead.

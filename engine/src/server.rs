@@ -246,6 +246,22 @@ pub fn server_args_adaptive(
         args.push("--chat-template-kwargs".to_string());
         args.push(format!("{{\"system\":{}}}", json_string(system)));
     }
+
+    // Speculative decoding. `--spec-draft` supplies a draft/MTP model (`-md`),
+    // and `--spec-type` selects the strategy (e.g. ngram-simple needs no draft,
+    // draft-mtp needs the MTP head).
+    if let Some(draft) = &config.spec_draft_model {
+        args.push("-md".to_string());
+        args.push(draft.clone());
+    }
+    if let Some(kind) = &config.spec_type {
+        args.push("--spec-type".to_string());
+        args.push(kind.clone());
+    }
+    if let Some(n) = config.spec_draft_n_max {
+        args.push("--spec-draft-n-max".to_string());
+        args.push(n.to_string());
+    }
     args
 }
 
@@ -325,6 +341,15 @@ mod tests {
         let mut argv: Vec<String> = vec!["engine".to_string()];
         argv.extend(args.iter().map(|s| s.to_string()));
         EngineConfig::from_args(argv).unwrap()
+    }
+
+    /// Expect a usage error and return its message, for negative tests.
+    fn config_with_err(args: &[&str]) -> String {
+        let mut argv: Vec<String> = vec!["engine".to_string()];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        EngineConfig::from_args(argv)
+            .expect_err("expected a usage error")
+            .to_string()
     }
 
     #[test]
@@ -474,6 +499,104 @@ mod tests {
             .position(|a| a == "--chat-template-kwargs")
             .expect("flag present");
         assert_eq!(args[idx + 1], r#"{"system":"You are terse."}"#);
+    }
+
+    #[test]
+    fn spec_and_override_flags_parse() {
+        let cfg = config_with(&[
+            "/s",
+            "/m.gguf",
+            "--ctx",
+            "16384",
+            "--n-cpu-moe",
+            "30",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft",
+            "/mtp.gguf",
+            "--spec-draft-n-max",
+            "2",
+        ]);
+        assert_eq!(cfg.ctx_override, Some(16384));
+        assert_eq!(cfg.n_cpu_moe_override, Some(30));
+        assert_eq!(cfg.spec_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(cfg.spec_draft_model.as_deref(), Some("/mtp.gguf"));
+        assert_eq!(cfg.spec_draft_n_max, Some(2));
+    }
+
+    #[test]
+    fn bad_numeric_override_is_rejected() {
+        let err = config_with_err(&["/s", "/m", "--ctx", "lots"]);
+        assert!(err.contains("--ctx must be a number"), "{err}");
+    }
+
+    #[test]
+    fn overrides_apply_to_the_plan() {
+        use crate::adapt::Strategy;
+        let hw = crate::telemetry::HardwareProfile {
+            has_cuda: true,
+            vram_free_mb: 5747,
+            vram_total_mb: 6144,
+            ram_avail_mb: 16000,
+            threads: 16,
+        };
+        let model = crate::tiers::ModelProfile {
+            geometry: crate::tiers::ModelGeometry {
+                block_count: 41,
+                expert_block_mb: 416,
+                measured: true,
+            },
+            expert_count: 256,
+            expert_used_count: 8,
+            context_length: 32768,
+            file_size_mb: 29000,
+        };
+        let base = crate::adapt::plan_for(&hw, &model);
+        assert_eq!(base.strategy, Strategy::MoECache);
+        assert_eq!(base.context, 8192);
+
+        let tuned = base.clone().with_overrides(Some(16384), Some(30));
+        assert_eq!(tuned.context, 16384);
+        assert_eq!(tuned.n_cpu_moe, Some(30));
+        // The override is recorded so --print-args shows it.
+        assert!(tuned.notes.iter().any(|n| n.contains("context overridden")));
+    }
+
+    #[test]
+    fn spec_flags_reach_the_command() {
+        let cfg = config_with(&[
+            "/s",
+            "/m.gguf",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft",
+            "/mtp.gguf",
+            "--spec-draft-n-max",
+            "2",
+        ]);
+        let hw = crate::telemetry::HardwareProfile {
+            has_cuda: false,
+            vram_free_mb: 0,
+            vram_total_mb: 0,
+            ram_avail_mb: 32000,
+            threads: 4,
+        };
+        let model = crate::tiers::ModelProfile {
+            geometry: crate::tiers::ModelGeometry {
+                block_count: 8,
+                expert_block_mb: 10,
+                measured: true,
+            },
+            expert_count: 1,
+            expert_used_count: 1,
+            context_length: 4096,
+            file_size_mb: 100,
+        };
+        let plan = crate::adapt::plan_for(&hw, &model);
+        let args = server_args_adaptive(&cfg, &plan).join(" ");
+        assert!(args.contains("-md /mtp.gguf"), "{args}");
+        assert!(args.contains("--spec-type draft-mtp"), "{args}");
+        assert!(args.contains("--spec-draft-n-max 2"), "{args}");
     }
 
     #[test]

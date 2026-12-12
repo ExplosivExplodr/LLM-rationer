@@ -14,9 +14,6 @@
 use crate::telemetry::HardwareProfile;
 use crate::tiers::ModelProfile;
 
-/// Base VRAM footprint (attention, shared experts, KV cache, CUDA context) in
-/// MB, before any routed-expert weights. Mirrors the tier planner's constant.
-const BASE_FOOTPRINT_MB: u64 = 3750;
 /// Fraction of free VRAM we are willing to fill before spilling to CPU. Leaving
 /// headroom avoids hard OOM during activation/workspace spikes.
 const VRAM_FILL_PCT: u64 = 90;
@@ -25,6 +22,22 @@ const BLOCK_OVERHEAD_PCT: u64 = 5;
 /// VRAM reserve for a *dense* model: just KV + workspaces, since the file size
 /// already counts the model's own attention/FFN weights.
 const DENSE_FOOTPRINT_MB: u64 = 1024;
+/// Reserve charged before pinning routed experts when the model is MoE.
+///
+/// Calibrated against measurement, not guessed. On a 6 GB RTX 3060 with
+/// Qwen4-35B-A3B (436 MB/block, 41 blocks) a sweep of `--n-cpu-moe` gave:
+/// 33 -> 40.7 tok/s (best), 34 -> 39.9, 38 -> 37.8, and 30/32 -> CUDA OOM.
+/// The old constant (3750 MB, shared with the dense path) pinned only 3 blocks
+/// and emitted 38, ~7.7% off the optimum. llama.cpp needs far less headroom than
+/// that when experts stream from RAM, so the MoE reserve is much smaller — but it
+/// must stay clear of the OOM cliff, hence the explicit safety margin below.
+const MOE_FOOTPRINT_MB: u64 = 1600;
+/// Extra VRAM held back so the derived split never lands on the OOM cliff.
+///
+/// Measured: `--n-cpu-moe` 32 failed to allocate (needed 6175 MB of a 6144 MB
+/// card) while 33 loaded. Keeping this many MB in reserve biases the planner
+/// toward the safe side of that cliff at the cost of at most one block.
+const MOE_OOM_GUARD_MB: u64 = 512;
 /// Fraction of a dense model's on-disk size that actually lands in VRAM.
 ///
 /// A Q8_0 GGUF is larger than the VRAM it occupies at run time: llama.cpp keeps
@@ -117,13 +130,13 @@ pub fn plan_for(hw: &HardwareProfile, model: &ModelProfile) -> AdaptationPlan {
 
     // Usable VRAM after the fixed footprint, and after the fill-margin.
     //
-    // The footprint reserve differs by model kind: a MoE model keeps a large
-    // shared-expert/attn base alongside its routed blocks, while a dense model's
-    // on-disk size already accounts for its own attention and FFN weights, so only
-    // a modest KV/workspace allowance is needed. Using the MoE-sized reserve for a
-    // dense model wrongly rejected models that fit comfortably on the GPU.
+    // The footprint reserve differs by model kind: a MoE model needs only a modest
+    // shared-attention/workspace allowance because its experts stream from RAM,
+    // while a dense model's on-disk size already accounts for its own attention and
+    // FFN weights. Both are calibrated against measurement; see the constants.
     let reserve = if model.is_moe() {
-        BASE_FOOTPRINT_MB
+        // Guard against the OOM cliff measured just below the optimum split.
+        MOE_FOOTPRINT_MB + MOE_OOM_GUARD_MB
     } else {
         DENSE_FOOTPRINT_MB
     };
@@ -228,6 +241,29 @@ fn choose_context(hw: &HardwareProfile, model: &ModelProfile) -> u32 {
 }
 
 impl AdaptationPlan {
+    /// Apply user overrides from the command line on top of the planner's choice.
+    ///
+    /// `--ctx` forces the context size and `--n-cpu-moe` forces the expert split;
+    /// both are for tuning, since the planner's values are arithmetic rather than
+    /// measured. A note is recorded so `--print-args` shows what was overridden.
+    pub fn with_overrides(mut self, ctx: Option<u32>, n_cpu_moe: Option<u32>) -> Self {
+        if let Some(c) = ctx {
+            if c != self.context {
+                self.notes
+                    .push(format!("context overridden: {} -> {c}", self.context));
+                self.context = c;
+            }
+        }
+        if let Some(n) = n_cpu_moe {
+            if self.n_cpu_moe != Some(n) {
+                self.notes
+                    .push(format!("--n-cpu-moe overridden: {:?} -> {n}", self.n_cpu_moe));
+                self.n_cpu_moe = Some(n);
+            }
+        }
+        self
+    }
+
     /// Render the plan as `llama-server` arguments (excluding `-m`, `--port`,
     /// `-t`, `-np`, KV type, which the caller supplies).
     pub fn server_args(&self) -> Vec<String> {
