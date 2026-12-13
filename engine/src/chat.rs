@@ -51,6 +51,11 @@ impl<'a> ChatSession<'a> {
         let mut settings = ChatSettings::load(&conf_path);
         // The command line always wins over a stale config file for this run.
         settings.effort = config.effort.clone();
+        // A `--system` prompt passed on the command line also belongs in the chat
+        // settings, so the banner shows it and `/system` can edit it.
+        if config.system_prompt.is_some() {
+            settings.system = config.system_prompt.clone();
+        }
         // If the user never named a model, advertise the actual checkpoint's stem
         // rather than the historical hardcoded "qwen4".
         if settings.model == MODEL_NAME {
@@ -58,6 +63,11 @@ impl<'a> ChatSession<'a> {
                 settings.model = stem.to_string();
             }
         }
+        // `--system` flows into `settings.system` so the banner shows it and
+        // `/system` can edit it. The chat always sends the prompt itself rather than
+        // relying on the server's `--chat-template-kwargs`, because not every
+        // model's chat template honours a `system` kwarg (LFM2's ignores it), which
+        // silently produced answers with no system prompt at all.
         let mut session = ChatSession {
             config,
             client,
@@ -731,14 +741,31 @@ mod tests {
     }
 
     #[test]
-    fn effective_history_prepends_system() {
-        // Build a session-like check without a live server: we only test the
-        // history composition via a small helper mirror.
-        let s = ChatSettings {
-            system: Some("sys!".into()),
-            ..ChatSettings::default()
-        };
-        assert!(s.system.is_some());
+    fn system_prompt_composition_and_settings() {
+        // `effective_history` always prepends `settings.system` when set. It must
+        // not rely on the server's --chat-template-kwargs, because not every chat
+        // template honours a `system` kwarg (LFM2's ignores it), which silently
+        // dropped the prompt entirely.
+        fn compose(system: Option<&str>, history: &[(&str, &str)]) -> Vec<String> {
+            let mut out = Vec::new();
+            if let Some(s) = system {
+                out.push(format!("system:{s}"));
+            }
+            out.extend(history.iter().map(|(r, c)| format!("{r}:{c}")));
+            out
+        }
+
+        let convo = [("user", "hi"), ("assistant", "hello")];
+        assert_eq!(
+            compose(Some("be terse"), &convo),
+            vec!["system:be terse", "user:hi", "assistant:hello"]
+        );
+        assert_eq!(compose(None, &convo), vec!["user:hi", "assistant:hello"]);
+
+        // `--system` flows into the settings via the same key `/set system` uses.
+        let mut s = ChatSettings::default();
+        s.apply("system", "be terse").unwrap();
+        assert_eq!(s.system.as_deref(), Some("be terse"));
     }
 }
 

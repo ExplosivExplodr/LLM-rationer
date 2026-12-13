@@ -138,7 +138,12 @@ impl EngineConfig {
         };
         let proxy_listen_port = match flag_value("listen") {
             Some(v) => parse_port("listen", v)?,
-            None => port,
+            // The proxy must not default to `port`: that is where llama-server
+            // listens, so binding it too fails with EADDRINUSE. Default to the
+            // next port up (8000 -> 8001) so `--proxy` works with no extra flags.
+            None => port
+                .checked_add(1)
+                .ok_or_else(|| EngineError::Usage("cannot derive a proxy port from 65535; pass --listen".to_string()))?,
         };
 
         // An external server has no child to manage and no tiers for us to
@@ -268,7 +273,7 @@ pub fn usage(program: &str) -> String {
          <path/to/llama-server> <path/to/model.gguf> [low|medium|high|xhigh]\n\
          \x20 --proxy       expose an OpenAI-compatible endpoint instead of terminal chat\n\
          \x20 --port        llama-server port (default {DEFAULT_PORT})\n\
-         \x20 --listen      port the proxy binds to (defaults to --port)\n\
+         \x20 --listen      port the proxy binds to (default: --port + 1)\n\
          \x20 --external    do not spawn a server; use one already running on --port\n\
          \x20 --no-prewarm  skip the L2 page-cache warm-up pass\n\
          \x20 --print-args  print the derived llama-server command and exit without launching\n\
@@ -321,7 +326,18 @@ mod tests {
             EngineConfig::from_args(args(&["e", "--proxy", "--port", "9000", "/s", "/m"])).unwrap();
         assert_eq!(cfg.mode, Mode::Proxy);
         assert_eq!(cfg.port, 9000);
-        assert_eq!(cfg.proxy_listen_port, 9000);
+        // The proxy must not share llama-server's port: binding both fails with
+        // EADDRINUSE, which used to make plain `--proxy` unusable.
+        assert_eq!(cfg.proxy_listen_port, 9001);
+        assert_ne!(cfg.proxy_listen_port, cfg.port);
+    }
+
+    #[test]
+    fn explicit_listen_port_still_wins() {
+        let cfg =
+            EngineConfig::from_args(args(&["e", "--proxy", "--port", "9000", "--listen", "9100", "/s", "/m"]))
+                .unwrap();
+        assert_eq!(cfg.proxy_listen_port, 9100);
     }
 
     #[test]

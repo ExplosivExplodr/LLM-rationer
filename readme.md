@@ -53,8 +53,13 @@ engine [--proxy] [--port N] [--listen N] [--no-prewarm] [--external] [--print-ar
 
 Without `--proxy` the engine spawns `llama-server`, warms the L2 page cache and
 drops you into a terminal chat. With `--proxy` it exposes an OpenAI-compatible
-endpoint on `--listen` (defaulting to `--port`) that forwards
-`/v1/chat/completions`, plus `/v1/models` and `/health`.
+endpoint on `--listen`, which defaults to **one port above `--port`** (8000 → 8001)
+because llama-server already owns `--port` and binding both fails with
+`EADDRINUSE`. It forwards `/v1/chat/completions`, plus `/v1/models` and `/health`.
+
+llama-server's own stderr is written to `$RATIONER_SERVER_LOG` (default
+`<tmp>/rationer-server-<pid>.log`) and the path is printed, so a failed launch can
+be diagnosed instead of surfacing only as "exited with status 1".
 
 `--external` skips spawning and uses a server already listening on `--port`.
 
@@ -118,8 +123,12 @@ is likely a win — measure before relying on it.
 ## Interactive chat
 
 Without `--proxy` the engine drops you into a terminal chat that needs no external
-harness. Everything is live-editable and persisted to
-`~/.config/rationer/chat.conf` (respects `$XDG_CONFIG_HOME`):
+harness. A `--system` prompt given on the command line is applied here too: it is
+shown in the banner, becomes the starting value for `/system`, and is sent with
+every request by the chat itself (not via the server's chat template, because not
+every template honours a `system` kwarg — LFM2's ignores it). Everything is
+live-editable and persisted to `~/.config/rationer/chat.conf` (respects
+`$XDG_CONFIG_HOME`):
 
 | command | effect |
 | --- | --- |

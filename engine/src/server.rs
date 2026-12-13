@@ -50,7 +50,7 @@ impl Server {
         let child = Command::new(&config.server_bin)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(server_log_sink())
             .spawn()
             .map_err(|e| {
                 EngineError::Server(format!(
@@ -96,7 +96,7 @@ impl Server {
         let child = Command::new(&config.server_bin)
             .args(&args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(server_log_sink())
             .spawn()
             .map_err(|e| {
                 EngineError::Server(format!(
@@ -191,7 +191,30 @@ fn stop_child(child: &mut Option<Child>) {
     }
 }
 
-/// Build the `llama-server` command line from an [`AdaptationPlan`].
+/// Where llama-server's stderr goes.
+///
+/// The engine used to send it to `/dev/null`, so a startup failure (bad flag,
+/// CUDA OOM, unsupported template) surfaced only as "exited with status 1" with
+/// no clue why. Now it is written to `$RATIONER_SERVER_LOG`, or
+/// `<tmp>/rationer-server-<pid>.log`, and the path is reported so the user can
+/// read it. When the file cannot be created we fall back to discarding, matching
+/// the old behaviour rather than failing startup.
+fn server_log_sink() -> Stdio {
+    let path = std::env::var_os("RATIONER_SERVER_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("rationer-server-{}.log", std::process::id()))
+        });
+    match std::fs::File::create(&path) {
+        Ok(file) => {
+            eprintln!("[Engine] llama-server stderr -> {}", path.display());
+            Stdio::from(file)
+        }
+        Err(_) => Stdio::null(),
+    }
+}
+
+
 ///
 /// This is the adaptive counterpart to [`server_args`]: the placement flags
 /// (`-ngl`, `-c`, `--n-cpu-moe`, `--moe-cache-mib`, `-ot`) come from the plan,
