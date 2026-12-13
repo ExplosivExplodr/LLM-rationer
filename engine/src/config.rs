@@ -178,6 +178,49 @@ impl EngineConfig {
         })
     }
 
+    /// Reject paths that do not exist before anything is launched.
+    ///
+    /// Called from `main` rather than `from_args` so argument parsing stays a pure
+    /// function that tests can exercise with placeholder paths. Without this check a
+    /// stale `--lora` or `--spec-draft` path surfaced only as "llama-server exited
+    /// during startup with exit status: 1" after a full model load.
+    pub fn validate_paths(&self) -> Result<(), EngineError> {
+        for (flag, path) in self.existing_path_args() {
+            if !path.exists() {
+                return Err(EngineError::Usage(format!(
+                    "--{flag} path does not exist: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The (flag name, path) pairs the user supplied that must exist on disk.
+    fn existing_path_args(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut out = Vec::new();
+        // In external mode the engine never touches these, so a stale path is the
+        // caller's problem, not ours.
+        if self.external_server {
+            return out;
+        }
+        out.push(("path to llama-server", self.server_bin.clone()));
+        // The model is passed positionally, so it has no `--flag` name.
+        out.push(("model", self.model_path.clone()));
+        for lora in &self.loras {
+            // A `path:scale` entry must be checked on the path half only.
+            let path = match lora.rsplit_once(':') {
+                Some((p, s)) if s.parse::<f32>().is_ok() && p.ends_with(".gguf") => p,
+                _ => lora.as_str(),
+            };
+            out.push(("lora", PathBuf::from(path)));
+        }
+        if let Some(draft) = &self.spec_draft_model {
+            out.push(("spec-draft", PathBuf::from(draft)));
+        }
+        out
+    }
+
     /// Override the readiness deadline; intended for tests.
     pub fn with_readiness_deadline(mut self, deadline: Duration) -> Self {
         self.readiness_override = Some(deadline);
@@ -330,6 +373,54 @@ mod tests {
         // EADDRINUSE, which used to make plain `--proxy` unusable.
         assert_eq!(cfg.proxy_listen_port, 9001);
         assert_ne!(cfg.proxy_listen_port, cfg.port);
+    }
+
+    #[test]
+    fn validate_paths_rejects_missing_aux_files() {
+        // A stale --lora / --spec-draft path must be caught before launch, not by
+        // llama-server after a full model load.
+        let cfg = EngineConfig::from_args(args(&[
+            "e",
+            "/bin/sh",
+            "/tmp",
+            "--lora",
+            "/nonexistent/adapter.gguf",
+        ]))
+        .unwrap();
+        let err = cfg.validate_paths().expect_err("missing lora must fail");
+        assert!(err.to_string().contains("--lora path does not exist"), "{err}");
+
+        let cfg = EngineConfig::from_args(args(&[
+            "e",
+            "/bin/sh",
+            "/tmp",
+            "--spec-draft",
+            "/nonexistent/mtp.gguf",
+        ]))
+        .unwrap();
+        let err = cfg.validate_paths().expect_err("missing draft must fail");
+        assert!(err.to_string().contains("--spec-draft path does not exist"), "{err}");
+
+        // Real paths (server binary and model dir both exist here) pass.
+        let cfg = EngineConfig::from_args(args(&["e", "/bin/sh", "/tmp"])).unwrap();
+        cfg.validate_paths().expect("existing paths must pass");
+    }
+
+    #[test]
+    fn validate_paths_checks_the_path_half_of_scale_suffix() {
+        let cfg = EngineConfig::from_args(args(&[
+            "e",
+            "/bin/sh",
+            "/tmp",
+            "--lora",
+            "/nonexistent/adapter.gguf:0.7",
+        ]))
+        .unwrap();
+        let err = cfg.validate_paths().expect_err("must check the path, not path:scale");
+        assert!(
+            err.to_string().contains("/nonexistent/adapter.gguf"),
+            "should report the bare path, got: {err}"
+        );
     }
 
     #[test]

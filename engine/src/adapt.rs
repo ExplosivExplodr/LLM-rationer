@@ -264,6 +264,41 @@ impl AdaptationPlan {
         self
     }
 
+    /// Free VRAM for a speculative-decoding draft head.
+    ///
+    /// The draft model loads onto the GPU and needs its own buffer. On a card the
+    /// main model already fills, that allocation fails with a CUDA OOM deep in
+    /// llama-server's startup. Measured on a 6 GB RTX 3060 with Qwen4 IQ4_XS:
+    /// the MTP head wanted ~980 MiB and OOM'd at `--n-cpu-moe 34`, but loaded at 40.
+    ///
+    /// Each extra CPU-offloaded layer frees roughly one expert block, so this raises
+    /// the split just enough to cover `reserve_mb`, reporting the cost. If no further
+    /// layers remain, it says so instead of pretending the config will work.
+    pub fn reserve_for_draft(&mut self, reserve_mb: u64, block_mb: u64, blocks: u32) -> bool {
+        let Some(current) = self.n_cpu_moe else {
+            return true; // nothing offloaded to adjust; the strategy did not need it
+        };
+        if block_mb == 0 {
+            return true;
+        }
+        let extra = reserve_mb.div_ceil(block_mb);
+        let wanted = (u64::from(current) + extra).min(u64::from(blocks));
+        if wanted == u64::from(current) {
+            self.notes.push(
+                "WARNING: a draft model needs ~{reserve_mb} MB of VRAM but no layers \
+                 remain to offload; this will likely CUDA-OOM. Use a smaller draft \
+                 quant, lower --ctx, or drop --spec-draft."
+                    .replace("{reserve_mb}", &reserve_mb.to_string()),
+            );
+            return false;
+        }
+        self.notes.push(format!(
+            "draft model reserve: --n-cpu-moe {current} -> {wanted} to free ~{reserve_mb} MB"
+        ));
+        self.n_cpu_moe = Some(wanted as u32);
+        true
+    }
+
     /// Render the plan as `llama-server` arguments (excluding `-m`, `--port`,
     /// `-t`, `-np`, KV type, which the caller supplies).
     pub fn server_args(&self) -> Vec<String> {

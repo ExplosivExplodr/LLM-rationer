@@ -114,11 +114,22 @@ repetitive counting):
 
 `ngram-simple` needs no draft file and costs no VRAM: it is a free ~20% on
 repetitive/structured output and neutral on prose. The MTP draft head is the same
-mechanism Strata uses, but on a 6 GB card its **+1.8 GB of VRAM squeezes the expert
-cache**: draft acceptance measured 48% on prose (mean length 1.9) versus 90%+ on
-repetitive text (2.8), so prose got ~2× *slower* while structured output improved.
-On a card with VRAM to spare, or with a larger host-RAM working set, the MTP route
-is likely a win — measure before relying on it.
+mechanism Strata uses, but it **loads onto the GPU and needs its own buffer**
+(~980 MiB for the 1.5 GB Q4_K head). When `--spec-draft` is given the planner
+raises `--n-cpu-moe` to free that much room and says so in `--print-args`
+(for Qwen4 on a 6 GB card: 34 → 37). If nothing is left to offload it warns that
+the run will likely CUDA-OOM instead of failing halfway through startup.
+
+Even when it fits it was a net loss on this card — freeing VRAM for the draft
+costs more GPU-resident experts than the draft earns back:
+
+| configuration | warm decode |
+| --- | ---: |
+| `--n-cpu-moe 34`, no draft | **39.6 tok/s** |
+| `--n-cpu-moe 40` + MTP draft (51% acceptance) | 35.3 tok/s |
+
+On a card with VRAM to spare, or once the machine has the RAM to keep the expert
+set hot, the MTP route should win — measure before relying on it.
 
 ## Interactive chat
 

@@ -24,6 +24,13 @@ fn main() -> ExitCode {
         }
     };
 
+    // Fail fast on a stale --lora / --spec-draft path instead of letting
+    // llama-server discover it after a multi-gigabyte model load.
+    if let Err(e) = config.validate_paths() {
+        eprintln!("{e}");
+        return ExitCode::from(2);
+    }
+
     match run(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -61,7 +68,26 @@ fn run(config: EngineConfig) -> Result<(), EngineError> {
         let plan = TierPlan::compute(&config.model_path);
         let hw = HardwareProfile::probe();
         let model = ModelProfile::probe(&config.model_path);
-        let adaptation = plan_for(&hw, &model)
+        let mut adaptation = plan_for(&hw, &model);
+        // A speculative-decoding draft head loads onto the GPU and needs its own
+        // VRAM. Reserve it *before* user overrides so it competes with the planner's
+        // own budget rather than with an already-saturated split.
+        if let Some(draft) = &config.spec_draft_model {
+            let draft_mb = std::fs::metadata(draft)
+                .map(|m| m.len().div_ceil(1024 * 1024))
+                .unwrap_or(1024);
+            // Measured on a 6 GB RTX 3060: the 1.5 GB MTP head allocated ~980 MiB of
+            // GPU buffer, i.e. roughly two thirds of its file size (the rest stays in
+            // host memory). Charging the full file size over-offloads experts and
+            // throws away the GPU cache, so estimate at that measured ratio.
+            let reserve_mb = draft_mb / 3 * 2 + 128;
+            adaptation.reserve_for_draft(
+                reserve_mb,
+                model.geometry.effective_expert_block_mb(),
+                model.geometry.block_count,
+            );
+        }
+        let adaptation = adaptation
             .with_overrides(config.ctx_override, config.n_cpu_moe_override);
         out.line("=== AI-MODEL-RATIONER (ADAPTIVE ENGINE) ===");
         out.line(&plan.describe());
